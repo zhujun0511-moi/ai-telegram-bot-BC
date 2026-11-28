@@ -310,3 +310,18 @@ def ticket_bar_dates(ticker: str, frm: str, to: str, _log=print) -> Optional[lis
         return None
     return sorted({datetime.fromtimestamp(r["t"] / 1000, EST_TZ).strftime("%Y-%m-%d")
                    for r in (j.get("results") or []) if r.get("t") is not None})
+
+
+# ══ 2026-11-28 dataset_health_check 用：TD 日線（Mongo D）對 Polygon 全市場單日（Jun 11-28「照建議改」）══
+
+def has_key() -> bool:
+    return bool(_key())
+
+
+def grouped_daily_close(day: str, _log=print) -> Optional[dict]:
+    """day（美東 YYYY-MM-DD）全市場股票日線收盤 → {代號: 收盤}（拆股調整口徑，與 TD 一致）。
+    休市日回 {}；HTTP 失敗回 None。一次呼叫拿全部（免費版可用，11-28 實測 12,616 支）。"""
+    code, j = _tk_get(f"/v2/aggs/grouped/locale/us/market/stocks/{day}", {"adjusted": "true"}, _log)
+    if code != 200 or j is None:
+        return None
+    return {r["T"]: float(r["c"]) for r in (j.get("results") or []) if r.get("T") and r.get("c") is not None}

@@ -1,7 +1,7 @@
 name: Dataset Health Check Weekly
 
 # 每週稽核 DATA_MAP 資料地圖是否與 dataset 實況一致（路徑/退役/未宣告寫入方）
-# + Yahoo(mp_data d.csv) vs TD(Mongo D) 週對帳（補「Yahoo mp_data 無 repo 側驗證」缺口）。
+# + TD(Mongo D) vs Polygon 全市場單日週對帳（最近 5 個交易日；2026-11-28 起取代已凍結的 Yahoo d.csv 比價）。
 # 見 dataset_health_check.py / handoff_subsystem_dataset_map.md。有告警 → job 變紅（＝需注意）。
 
 on:
@@ -37,5 +37,6 @@ jobs:
           MONGO_URI:        ${{ secrets.MONGO_URI }}
           HF_TOKEN:         ${{ secrets.HF_TOKEN }}
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
+          POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
           PYTHONUNBUFFERED: "1"
         run: python dataset_health_check.py --full

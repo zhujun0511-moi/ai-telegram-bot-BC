@@ -10,25 +10,25 @@ dataset_health_check.py — dataset 資料地圖稽核 + Yahoo(mp_data) vs TD(Mo
           ① 每 product 的 root / path_template（抽樣 ticker）能不能解到真的存在的檔；
           ② _retired 前綴是否真的沒了（還在＝告警）；
           ③ 未宣告寫入方：provenance.last_written_by ∉ expected_writers → 告警（只提示、不擋）。
-  [crosscheck] full_set 對 mp_data/ticker/{t}/d.csv(Yahoo) vs Mongo Bars period=D(TD)：
-          取 Yahoo 最新日期、在 Mongo D 找同日 close，差 > 門檻 → 告警。預設抽樣，--full 全掃。
-          2026-11-28：_map/ticker_bars.json 的 d 標 status=frozen（2026-10-18 撤銷復權序列）→ 整段略過不比；
-          沒標凍結但最後一天落後超過 STALE_WEEKDAYS 個平日 → 合成一條「停更」告警、該支不比價。
+  [crosscheck] 2026-11-28 改（Jun「照建議改」）：原「full_set 的 Yahoo d.csv vs TD」因 d.csv 自 2026-10-18 凍結
+          （撤銷復權序列，_map/ticker_bars.json 標 frozen）不再可比 → 改成 full_set 的 TD 日線（Mongo Bars period=D）
+          vs Polygon 全市場單日（courier/polygon.grouped_daily_close），最近 CHECK_DAYS 個交易日；
+          收盤差 > 門檻、Mongo 缺 Polygon 有成交的交易日 → 告警（一類一條，列前幾例）。
 
-env：MONGO_URI、HF_TOKEN、HF_REPO_ID（預設 zhujun0511-AI/ai-telegram-bot-dataset）。
-用法：python dataset_health_check.py [--full] [--sample N] [--tol 0.01]
+env：MONGO_URI、HF_TOKEN、HF_REPO_ID（預設 zhujun0511-AI/ai-telegram-bot-dataset）、POLYGON_KEY。
+用法：python dataset_health_check.py [--full] [--tol 0.01]（--full 保留相容，現在一律全掃）
 exit 0=無告警 / 1=有告警。Python 3.9 相容。
 """
 import os
 import sys
 import json
-import random
 import datetime
 from zoneinfo import ZoneInfo
 
 # 2026-10-16「唯一的門」：HF dataset、Mongo、鑰匙（含本機備援鑰匙檔）一律經 courier。
 from courier import mongo as M
 from courier import keys
+from courier import polygon as PG
 from courier.dataset import HealthDataset
 
 HF_REPO_DEFAULT = "zhujun0511-AI/ai-telegram-bot-dataset"
@@ -82,8 +82,9 @@ def run_audit(ds, have_paths):
     return warns
 
 
-STALE_WEEKDAYS = 5      # 2026-11-28：沒標凍結的檔，最後一天落後超過這麼多個平日＝停更（假日不扣，寧可寬）
-STALE_SHOW = 10         # 停更告警最多列幾支代號
+CHECK_DAYS = 5          # 2026-11-28：TD 日線對 Polygon，看最近幾個交易日
+MAX_LOOKBACK = 12       # 最多往回試幾個平日（遇休市日跳過）
+SHOW = 10               # 每類告警最多列幾支
 
 
 def frozen_periods(ticker_bars_doc):
@@ -95,94 +96,94 @@ def frozen_periods(ticker_bars_doc):
     return out
 
 
-def weekdays_behind(last_date, today):
-    """last_date（YYYY-MM-DD）之後到 today（含）有幾個平日；格式錯回 None。"""
-    try:
-        d = datetime.date.fromisoformat(str(last_date)[:10])
-    except ValueError:
-        return None
-    n = 0
-    while d < today:
-        d += datetime.timedelta(days=1)
+def recent_weekdays(today, n):
+    """today 之前（不含）往回 n 個平日，新到舊。"""
+    out, d = [], today
+    while len(out) < n:
+        d -= datetime.timedelta(days=1)
         if d.weekday() < 5:
-            n += 1
-    return n
+            out.append(d.isoformat())
+    return out
 
 
-def stale_warning(stale, total):
-    """stale＝[(代號, 最後日期)]；合成一條告警（不逐支洗版）。"""
-    if not stale:
-        return None
-    s = sorted(stale, key=lambda x: (x[1], x[0]))
-    show = "、".join("%s@%s" % x for x in s[:STALE_SHOW]) + ("…" if len(s) > STALE_SHOW else "")
-    return ("[crosscheck] ⚠️ d.csv 停更：%d／%d 支最後一天落後超過 %d 個平日（例：%s）；未標凍結，請查寫入方"
-            % (len(s), total, STALE_WEEKDAYS, show))
+def compare_day(day, td_close, pg_close, tol):
+    """單日比對。td_close／pg_close：{代號: 收盤}（td 只含 full_set）。
+    回 (對到數, 差超門檻 [(代號, 差%)], Mongo 缺這天 [代號], Polygon 查無 [代號])。"""
+    diff, miss_td, miss_pg, n = [], [], [], 0
+    for t, c in sorted(td_close.items()):
+        if c is None:
+            if t in pg_close:
+                miss_td.append(t)
+            continue
+        p = pg_close.get(t)
+        if p is None or p == 0:
+            miss_pg.append(t); continue
+        n += 1
+        d = abs(c - p) / p
+        if d > tol:
+            diff.append((t, round(d * 100, 2)))
+    return n, diff, miss_td, miss_pg
 
 
-def run_crosscheck(ds, full, sample_n, tol, frozen=None, today=None):
+def _show(xs):
+    return "、".join(xs[:SHOW]) + ("…" if len(xs) > SHOW else "")
+
+
+def run_crosscheck(tol, fetch=None, today=None, log=print):
+    """2026-11-28 改：原「Yahoo d.csv vs TD」因 d.csv 自 2026-10-18 凍結（撤銷復權序列）不再可比，
+    改成「TD 日線（Mongo D）vs Polygon 全市場單日」最近 CHECK_DAYS 個交易日（一天一次呼叫）。
+    差 > tol、Mongo 缺了 Polygon 有的交易日 → 告警；Polygon 查無的代號只計數（多半是合成籃／寫法不同）。"""
     warns = []
-    frozen = frozen or {}
-    if "d" in frozen:
-        # 2026-11-28：d.csv（前復權）2026-10-18 起凍結（撤銷復權序列），TD 會回頭調拆股，比價必然對不上 → 不比
-        print("[crosscheck] d.csv 已凍結（自 %s，見 _map/ticker_bars.json），略過比價" % frozen["d"])
-        return warns
+    fetch = fetch or PG.grouped_daily_close
     today = today or datetime.datetime.now(ET).date()
     cfg = M.find_one("StockData", "Configs", {"type": "ticker_lists"}) or {}
     full_set = sorted({str(t).upper() for t in
                        (cfg.get("full_set") or (cfg.get("lists", {}) or {}).get("full_set") or [])})
-    tickers = full_set if full else random.sample(full_set, min(sample_n, len(full_set)))
-    print("[crosscheck] Yahoo(mp_data d.csv) vs TD(Mongo D)｜%d 支（tol=%.3f%%）" % (len(tickers), tol * 100))
-    checked = flagged = skipped = 0
-    stale = []
-    for t in sorted(tickers):
-        row = ds.last_csv_row("mp_data/ticker/%s/d.csv" % t)
-        if not row:
-            skipped += 1; continue
-        parts = row.split(",")
-        if len(parts) < 5:
-            skipped += 1; continue
-        ydate = parts[0][:10]
-        lag = weekdays_behind(ydate, today)
-        if lag is not None and lag > STALE_WEEKDAYS:
-            stale.append((t, ydate)); continue    # 停更的不比價（拆股後必然對不上，只會洗版）
-        try:
-            yclose = float(parts[4])
-        except Exception:
-            skipped += 1; continue
-        doc = M.find_one("StockData", "Bars", {"ticker": t, "period": "D"}, {"bars": 1})
-        if not doc or not doc.get("bars"):
-            skipped += 1; continue
-        mclose = None
-        for b in doc["bars"]:
-            if str(b.get("t", ""))[:10] == ydate:
+    days, pg = [], {}
+    for d in recent_weekdays(today, MAX_LOOKBACK):
+        got = fetch(d)
+        if got is None:
+            warns.append("[crosscheck] ⚠️ Polygon %s 查詢失敗，無法核對" % d)
+            return warns
+        if got:                       # 空＝休市
+            days.append(d); pg[d] = got
+        if len(days) >= CHECK_DAYS:
+            break
+    log("[crosscheck] TD(Mongo D) vs Polygon 全市場單日｜%d 支｜交易日 %s（tol=%.3f%%）"
+        % (len(full_set), "、".join(sorted(days)), tol * 100))
+    td = {d: {} for d in days}
+    for t in full_set:
+        doc = M.find_one("StockData", "Bars", {"ticker": t, "period": "D"}, {"bars": 1}) or {}
+        by = {}
+        for b in doc.get("bars") or []:
+            k = str(b.get("t", ""))[:10]
+            if k in td:
                 try:
-                    mclose = float(b.get("c"))
+                    by[k] = float(b.get("c"))
                 except Exception:
-                    mclose = None
-                break
-        if mclose is None or mclose == 0:
-            skipped += 1; continue
-        diff = abs(yclose - mclose) / mclose
-        checked += 1
-        if diff > tol:
-            flagged += 1
-            warns.append("[crosscheck] ⚠️ %s @%s: Yahoo=%.4f vs TD=%.4f 差 %.2f%%"
-                         % (t, ydate, yclose, mclose, diff * 100))
-    w = stale_warning(stale, len(tickers))
-    if w:
-        warns.append(w)
-    print("[crosscheck] 對到 %d｜告警 %d｜跳過 %d（無共同日/缺檔）｜停更 %d" % (checked, flagged, skipped, len(stale)))
+                    pass
+        for d in days:
+            td[d][t] = by.get(d)
+    tot_n = 0; diffs = []; miss_td = []; miss_pg = set()
+    for d in sorted(days):
+        n, df, mt, mp = compare_day(d, td[d], pg[d], tol)
+        tot_n += n
+        diffs += ["%s@%s 差 %.2f%%" % (t, d, x) for t, x in df]
+        miss_td += ["%s@%s" % (t, d) for t in mt]
+        miss_pg |= set(mp)
+    if diffs:
+        warns.append("[crosscheck] ⚠️ TD 與 Polygon 收盤差 >%.1f%%：%d 筆（%s）" % (tol * 100, len(diffs), _show(diffs)))
+    if miss_td:
+        warns.append("[crosscheck] ⚠️ Mongo D 缺 Polygon 有成交的交易日：%d 筆（%s）" % (len(miss_td), _show(miss_td)))
+    log("[crosscheck] 比對 %d 筆｜差超門檻 %d｜Mongo 缺日 %d｜Polygon 查無 %d 支（%s）"
+        % (tot_n, len(diffs), len(miss_td), len(miss_pg), _show(sorted(miss_pg))))
     return warns
 
 
 def main():
-    full = "--full" in sys.argv
     tol = 0.01
-    sample_n = 40
     if "--tol" in sys.argv:
         tol = float(sys.argv[sys.argv.index("--tol") + 1])
-    if "--sample" in sys.argv:
-        sample_n = int(sys.argv[sys.argv.index("--sample") + 1])
     # 原 _load_env()：本機備援鑰匙檔（GitHub 上不存在＝空）——2026-10-16 起只在門內讀，這裡只問「有沒有」
     uri_ok = bool(keys.has_raw("MONGO_URI") or keys.local_env_has("MONGO_URI"))
     repo = keys.env_strip("HF_REPO_ID") or keys.local_env_repo_id() or HF_REPO_DEFAULT
@@ -201,7 +202,10 @@ def main():
     frozen = frozen_periods(ds.dl_json(tb_path)) if tb_path else {}
     if frozen:
         print("[audit] 凍結的 period：%s" % "、".join("%s（自 %s）" % kv for kv in sorted(frozen.items())))
-    warns += run_crosscheck(ds, full, sample_n, tol, frozen=frozen)
+    if PG.has_key():
+        warns += run_crosscheck(tol)
+    else:
+        warns.append("[crosscheck] ⚠️ 缺 POLYGON_KEY，TD 日線無法核對")
     M.close_all()
 
     print("\n" + "=" * 60)
