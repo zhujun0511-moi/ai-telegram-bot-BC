@@ -348,24 +348,10 @@ def plan_publish(files, read, rows, tickers, inputs, polygon=None):
 
 # ── 外部 ──
 def gh_busy():
-    """有正式作業未完成 → 回 workflow 檔名；沒有 → None；不在 Actions 內 → None；API 失敗 → 'api_error'（當作忙）。"""
-    tok, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
-    if not tok or not repo:
-        return None
-    import requests
-    for st in ("in_progress", "queued"):
-        try:
-            j = requests.get("https://api.github.com/repos/%s/actions/runs" % repo, params={"status": st, "per_page": 50},
-                             headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json"}, timeout=20).json()
-        except Exception:
-            return "api_error"
-        if "workflow_runs" not in j:
-            return "api_error"
-        for r in j["workflow_runs"]:
-            name = (r.get("path") or "").split("/")[-1]
-            if name in GUARD:
-                return name
-    return None
+    """有正式作業未完成 → 回 workflow 檔名；沒有 → None；不在 Actions 內 → None；API 失敗 → 'api_error'（當作忙）。
+    2026-11-28：查詢搬進門 courier/github.busy_workflow（原本門外讀 GITHUB_TOKEN、直呼 API），行為不變。"""
+    from courier import github as GH
+    return GH.busy_workflow(GUARD)
 
 
 def load_inputs(files, read):

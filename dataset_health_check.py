@@ -12,6 +12,8 @@ dataset_health_check.py — dataset 資料地圖稽核 + Yahoo(mp_data) vs TD(Mo
           ③ 未宣告寫入方：provenance.last_written_by ∉ expected_writers → 告警（只提示、不擋）。
   [crosscheck] full_set 對 mp_data/ticker/{t}/d.csv(Yahoo) vs Mongo Bars period=D(TD)：
           取 Yahoo 最新日期、在 Mongo D 找同日 close，差 > 門檻 → 告警。預設抽樣，--full 全掃。
+          2026-11-28：_map/ticker_bars.json 的 d 標 status=frozen（2026-10-18 撤銷復權序列）→ 整段略過不比；
+          沒標凍結但最後一天落後超過 STALE_WEEKDAYS 個平日 → 合成一條「停更」告警、該支不比價。
 
 env：MONGO_URI、HF_TOKEN、HF_REPO_ID（預設 zhujun0511-AI/ai-telegram-bot-dataset）。
 用法：python dataset_health_check.py [--full] [--sample N] [--tol 0.01]
@@ -21,6 +23,8 @@ import os
 import sys
 import json
 import random
+import datetime
+from zoneinfo import ZoneInfo
 
 # 2026-10-16「唯一的門」：HF dataset、Mongo、鑰匙（含本機備援鑰匙檔）一律經 courier。
 from courier import mongo as M
@@ -29,6 +33,7 @@ from courier.dataset import HealthDataset
 
 HF_REPO_DEFAULT = "zhujun0511-AI/ai-telegram-bot-dataset"
 SAMPLE_TICKER = "AAPL"   # audit 抽樣解路徑用（full_set 幾乎必有）
+ET = ZoneInfo("America/New_York")
 
 
 # _load_env／_dl_json／_last_csv_row 已逐字搬進門（2026-10-16）：courier/keys.load_local_env、
@@ -77,14 +82,58 @@ def run_audit(ds, have_paths):
     return warns
 
 
-def run_crosscheck(ds, full, sample_n, tol):
+STALE_WEEKDAYS = 5      # 2026-11-28：沒標凍結的檔，最後一天落後超過這麼多個平日＝停更（假日不扣，寧可寬）
+STALE_SHOW = 10         # 停更告警最多列幾支代號
+
+
+def frozen_periods(ticker_bars_doc):
+    """2026-11-28：_map/ticker_bars.json 裡 status＝frozen 的 period → frozen_since（沒有＝空 dict）。"""
+    out = {}
+    for p, v in ((ticker_bars_doc or {}).get("periods") or {}).items():
+        if isinstance(v, dict) and v.get("status") == "frozen":
+            out[p] = v.get("frozen_since") or "?"
+    return out
+
+
+def weekdays_behind(last_date, today):
+    """last_date（YYYY-MM-DD）之後到 today（含）有幾個平日；格式錯回 None。"""
+    try:
+        d = datetime.date.fromisoformat(str(last_date)[:10])
+    except ValueError:
+        return None
+    n = 0
+    while d < today:
+        d += datetime.timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return n
+
+
+def stale_warning(stale, total):
+    """stale＝[(代號, 最後日期)]；合成一條告警（不逐支洗版）。"""
+    if not stale:
+        return None
+    s = sorted(stale, key=lambda x: (x[1], x[0]))
+    show = "、".join("%s@%s" % x for x in s[:STALE_SHOW]) + ("…" if len(s) > STALE_SHOW else "")
+    return ("[crosscheck] ⚠️ d.csv 停更：%d／%d 支最後一天落後超過 %d 個平日（例：%s）；未標凍結，請查寫入方"
+            % (len(s), total, STALE_WEEKDAYS, show))
+
+
+def run_crosscheck(ds, full, sample_n, tol, frozen=None, today=None):
     warns = []
+    frozen = frozen or {}
+    if "d" in frozen:
+        # 2026-11-28：d.csv（前復權）2026-10-18 起凍結（撤銷復權序列），TD 會回頭調拆股，比價必然對不上 → 不比
+        print("[crosscheck] d.csv 已凍結（自 %s，見 _map/ticker_bars.json），略過比價" % frozen["d"])
+        return warns
+    today = today or datetime.datetime.now(ET).date()
     cfg = M.find_one("StockData", "Configs", {"type": "ticker_lists"}) or {}
     full_set = sorted({str(t).upper() for t in
                        (cfg.get("full_set") or (cfg.get("lists", {}) or {}).get("full_set") or [])})
     tickers = full_set if full else random.sample(full_set, min(sample_n, len(full_set)))
     print("[crosscheck] Yahoo(mp_data d.csv) vs TD(Mongo D)｜%d 支（tol=%.3f%%）" % (len(tickers), tol * 100))
     checked = flagged = skipped = 0
+    stale = []
     for t in sorted(tickers):
         row = ds.last_csv_row("mp_data/ticker/%s/d.csv" % t)
         if not row:
@@ -93,6 +142,9 @@ def run_crosscheck(ds, full, sample_n, tol):
         if len(parts) < 5:
             skipped += 1; continue
         ydate = parts[0][:10]
+        lag = weekdays_behind(ydate, today)
+        if lag is not None and lag > STALE_WEEKDAYS:
+            stale.append((t, ydate)); continue    # 停更的不比價（拆股後必然對不上，只會洗版）
         try:
             yclose = float(parts[4])
         except Exception:
@@ -116,7 +168,10 @@ def run_crosscheck(ds, full, sample_n, tol):
             flagged += 1
             warns.append("[crosscheck] ⚠️ %s @%s: Yahoo=%.4f vs TD=%.4f 差 %.2f%%"
                          % (t, ydate, yclose, mclose, diff * 100))
-    print("[crosscheck] 對到 %d｜告警 %d｜跳過 %d（無共同日/缺檔）" % (checked, flagged, skipped))
+    w = stale_warning(stale, len(tickers))
+    if w:
+        warns.append(w)
+    print("[crosscheck] 對到 %d｜告警 %d｜跳過 %d（無共同日/缺檔）｜停更 %d" % (checked, flagged, skipped, len(stale)))
     return warns
 
 
@@ -141,7 +196,12 @@ def main():
 
     warns = []
     warns += run_audit(ds, have_paths)
-    warns += run_crosscheck(ds, full, sample_n, tol)
+    root_idx = ds.dl_json("DATA_MAP.json") or {}
+    tb_path = (root_idx.get("products") or {}).get("ticker_bars")
+    frozen = frozen_periods(ds.dl_json(tb_path)) if tb_path else {}
+    if frozen:
+        print("[audit] 凍結的 period：%s" % "、".join("%s（自 %s）" % kv for kv in sorted(frozen.items())))
+    warns += run_crosscheck(ds, full, sample_n, tol, frozen=frozen)
     M.close_all()
 
     print("\n" + "=" * 60)

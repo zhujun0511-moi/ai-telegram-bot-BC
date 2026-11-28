@@ -97,6 +97,27 @@ def _hdr(token):
             "X-GitHub-Api-Version": "2022-11-28"}
 
 
+def busy_workflow(guard):
+    """2026-11-28 從 catalog_roster.gh_busy 逐字搬進門（原本門外讀 GITHUB_TOKEN、直呼 API，door_audit 3 處）。
+    同倉庫有 guard 內的 workflow 正在跑或排隊 → 回檔名；沒有 → None；不在 Actions 內 → None；API 失敗 → 'api_error'（當作忙）。"""
+    tok, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
+    if not tok or not repo:
+        return None
+    for st in ("in_progress", "queued"):
+        try:
+            j = requests.get("%s/repos/%s/actions/runs" % (GH_API, repo), params={"status": st, "per_page": 50},
+                             headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json"}, timeout=20).json()
+        except Exception:
+            return "api_error"
+        if "workflow_runs" not in j:
+            return "api_error"
+        for r in j["workflow_runs"]:
+            name = (r.get("path") or "").split("/")[-1]
+            if name in guard:
+                return name
+    return None
+
+
 def find_run(repo, wf, alias, since_utc, find_run_s, log):
     """找 dispatch 之後建立的那個 run（同 workflow、event=workflow_dispatch、created_at ≥ since）。"""
     token = chain_token(alias)
