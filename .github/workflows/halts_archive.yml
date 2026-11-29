@@ -52,11 +52,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Offline tests
-        run: python tests/test_halts_archive.py
-
       - name: Install dependencies
         run: pip install pymongo requests pytz huggingface_hub
+
+      - name: Offline tests
+        run: python tests/test_halts_archive.py
 
       - name: Run
         env:
