@@ -47,6 +47,8 @@ STEPS = [
     ("bars_daily",       "BCP", "bars_daily.yml",       {"mode": "full"}, {"mode": "dry_run"}, 90),   # 要在 raw_writer 之後（讀 actions.csv）
     # 2026-11-18：考試庫週檔搬進回測庫（Jun 同意；沒有 sealed 的週就直接結束，只搬早於切點的週）
     ("exam_weekly_move", "BCP", "exam_weekly_move.yml", {"mode": "real"}, {"mode": "dry_run"}, 30),
+    # 2026-11-29：停牌公告存 dataset（Jun「加入每日盤後鏈」；回看 10 個交易日，漏的自動補）
+    ("halts_archive",    "BC",  "halts_archive.yml",    {"mode": "daily", "dry_run": "0"}, {"mode": "daily", "dry_run": "1"}, 30),
 ]
 
 

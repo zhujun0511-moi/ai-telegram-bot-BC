@@ -1,0 +1,82 @@
+name: Halts Archive (停牌公告存檔)
+
+# 2026-11-29 新增（Jun「剩下的同意」）：Nasdaq Trader 停牌公告每日存 dataset `_events/halts/v1/`，不進 Mongo。
+# 每日模式檢查最近 10 個交易日，沒存過或沒定稿（該日 20:00 美東前抓的）的就補抓 → GitHub 晚跑或漏跑幾天都補得回來。
+# 主要由夜間鏈（nightly_chain，盤後）最後一步觸發；這裡只留美東清晨約 05:00（UTC 10:00）一次當保底，順便把前一晚未定稿的覆蓋成定稿。
+# 回補模式：手動給起訖日。查詢間隔 ≥61 秒（條款：不超過每分鐘一次）。
+# 登記：MongoDB_Standard_v3「2026-11-29 停牌公告每日存檔」。公開 repo：日誌只印日期與筆數、不印代號。
+
+on:
+  schedule:
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "daily＝回看最近 10 個交易日；backfill＝補起訖日區間"
+        required: false
+        default: "daily"
+      start:
+        description: "backfill 起日 YYYY-MM-DD"
+        required: false
+        default: ""
+      end:
+        description: "backfill 訖日 YYYY-MM-DD"
+        required: false
+        default: ""
+      max_days:
+        description: "本次最多抓幾天（0＝不限，仍受時間上限）"
+        required: false
+        default: "0"
+      dry_run:
+        description: "1＝只讀取，不寫 dataset"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: halts-archive
+  cancel-in-progress: false
+
+jobs:
+  halts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Offline tests
+        run: python tests/test_halts_archive.py
+
+      - name: Install dependencies
+        run: pip install pymongo requests pytz huggingface_hub
+
+      - name: Run
+        env:
+          MONGO_URI:        ${{ secrets.MONGO_URI }}
+          HF_TOKEN:         ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
+          PYTHONUNBUFFERED: "1"
+          IN_MODE:          ${{ github.event.inputs.mode }}
+          IN_START:         ${{ github.event.inputs.start }}
+          IN_END:           ${{ github.event.inputs.end }}
+          IN_MAX:           ${{ github.event.inputs.max_days }}
+          IN_DRY:           ${{ github.event.inputs.dry_run }}
+        run: |
+          MODE="${IN_MODE:-daily}"
+          if [ "$MODE" != "daily" ] && [ "$MODE" != "backfill" ]; then echo "mode 只能 daily／backfill"; exit 1; fi
+          if ! [[ "${IN_MAX:-0}" =~ ^[0-9]{1,4}$ ]]; then echo "max_days 要是數字"; exit 1; fi
+          for v in "$IN_START" "$IN_END"; do
+            if [ -n "$v" ] && ! [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then echo "日期格式要 YYYY-MM-DD"; exit 1; fi
+          done
+          ARGS="--mode $MODE --max-days ${IN_MAX:-0}"
+          if [ "$MODE" = "backfill" ]; then ARGS="$ARGS --start $IN_START --end $IN_END"; fi
+          if [ "$IN_DRY" = "1" ]; then ARGS="$ARGS --dry-run"; fi
+          python halts_archive.py $ARGS
