@@ -45,6 +45,15 @@ FLUSH_ITEMS = 150
 MAX_ATTEMPTS = 3             # TD 回非「查無資料」錯誤時，最多跑幾晚
 RESULT_PREFIX = "_repair/results"
 POLY_PREFIX = "_repair/poly_vs_td"
+# ── 2026-12-02 Polygon 備份線（Jun「poly 作為備份，放臨時位置，TD 抓完就刪，要的只是結果；背景長時間運作，安全第一」）──
+SHADOW_PREFIX = "_repair/shadow/polygon"
+PG_SHADOW_PAUSE = 30.0       # Polygon 免費 5 次／分鐘，我們只用每 30 秒 1 次
+SHADOW_MAX_FAIL = 3          # 同一日期失敗幾次就不再試（例：超出兩年）
+# 同倉庫用 Polygon 的 workflow：有在跑／排隊就讓路（下次續）
+PG_GUARD = ("raw_writer_daily.yml", "bc_tickets.yml", "bc_verify_weekend.yml", "catalog_roster.yml", "catalog_rules.yml",
+            "change_table_fetch.yml", "dataset_health_weekly.yml", "listing_events.yml", "sector_history.yml",
+            "probe_splits.yml", "probe_dividends.yml")
+SHADOW_COLS = ["symbol", "date", "open", "high", "low", "close", "volume"]
 COLS = ["asset", "symbol", "interval", "stage", "date", "timestamp", "open", "high", "low", "close", "volume", "source"]
 WRITTEN_BY = "repair_fetch.py"
 MAP_DESCRIPTOR = {
@@ -447,7 +456,8 @@ def poly_probe(pg, item, today):
 
 
 def poly_compare(pg, item, rows, today, rnd):
-    if not rows or pg is None or rnd.random() >= POLY_SAMPLE:
+    # 2026-12-02：日線改由 Polygon 備份線全量核對，這裡只剩 5 分抽樣
+    if not rows or pg is None or item.get("interval") == "1day" or rnd.random() >= POLY_SAMPLE:
         return []
     sym = fetch_symbol(item)
     if not sym or "." in sym or "/" in sym:
@@ -588,6 +598,169 @@ def write_poly(hf, rows, day, log):
     log("[補抓站] Polygon 伴隨比對：本晚 %d 筆，累計 %d 筆" % (len(rows), len(every)))
 
 
+# ══ Polygon 備份線 ══════════════════════════════════════════════════
+
+def shadow_symbol(item):
+    sym = fetch_symbol(item)
+    if not sym or "." in sym or "/" in sym or item.get("interval") != "1day":
+        return None
+    return sym
+
+
+def shadow_dates(item, cut):
+    return sorted({str(x)[:10] for x in item.get("dates") or [] if str(x)[:10] >= cut}) if shadow_symbol(item) else []
+
+
+def shadow_plan(items, done, failed, cut):
+    """→ {日期: {Polygon 代號}}：還沒抓過、失敗次數未滿的近兩年日期。"""
+    plan = {}
+    for it in items:
+        sym = shadow_symbol(it)
+        for d in shadow_dates(it, cut):
+            if d in done or failed.get(d, 0) >= SHADOW_MAX_FAIL:
+                continue
+            plan.setdefault(d, set()).add(sym)
+    return plan
+
+
+def parse_grouped(results, symbols, day):
+    out = []
+    for r in results or []:
+        if r.get("T") in symbols:
+            try:
+                out.append({"symbol": r["T"], "date": day, "open": float(r["o"]), "high": float(r["h"]),
+                            "low": float(r["l"]), "close": float(r["c"]), "volume": float(r.get("v") or 0)})
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def audit_item(item, td_rows, shadow, cut, today):
+    """TD 抓完的一筆 → (audit, 逐筆比對列)。shadow＝{(代號, 日期): 列}；只記比例與計數，不放價格。"""
+    base = {"at": now_iso()}
+    ds = shadow_dates(item, cut)
+    if not ds:
+        return dict(base, status="out_of_range", n=0), []
+    sym = shadow_symbol(item)
+    if item.get("status") == "missing":
+        return dict(base, status="td_missing", n=0, shadow_dates=sum(1 for d in ds if (sym, d) in shadow)), []
+    rows = []
+    for r in td_rows:
+        p = shadow.get((sym, r["date"]))
+        if r["date"] not in ds or not p:
+            continue
+        row = {"run_date": today.isoformat(), "asset": item.get("asset", ""), "symbol": item["symbol"],
+               "interval": "1day", "date": r["date"], "timestamp": ""}
+        for k in ("open", "high", "low", "close"):
+            row["d_" + k] = (p[k] / r[k] - 1) if (p.get(k) and r.get(k)) else None
+        row["vol_ratio"] = (p["volume"] / r["volume"]) if (p.get("volume") and r.get("volume")) else None
+        rows.append(row)
+    if not rows:
+        return dict(base, status="no_shadow", n=0, shadow_dates=0), []
+    cl = [abs(x["d_close"]) for x in rows if x["d_close"] is not None]
+    close_ok = sum(1 for v in cl if v <= 0.0005)
+    ohlc_ok = sum(1 for x in rows if all(x["d_" + k] is not None and abs(x["d_" + k]) <= 0.001
+                                         for k in ("open", "high", "low", "close")))
+    vr = [x["vol_ratio"] for x in rows if x["vol_ratio"] is not None]
+    vol_ok = sum(1 for v in vr if abs(v - 1) <= 0.02)
+    n = len(rows)
+    return dict(base, status="match" if close_ok == n and ohlc_ok == n and vol_ok == n else "diff", n=n,
+                close_ok=close_ok, ohlc_ok=ohlc_ok, vol_ok=vol_ok, max_abs_close=max(cl) if cl else None,
+                vol_ratio_med=_q(vr, 0.5), shadow_dates=len({x["date"] for x in rows})), rows
+
+
+def _read_parquet_rows(hf, path, cache):
+    if path not in cache:
+        import pandas as pd
+        b = hf.read_bytes(path)
+        cache[path] = pd.read_parquet(io.BytesIO(b)).to_dict("records") if b else []
+    return cache[path]
+
+
+def run_shadow(mongo, pg, hf, busy, log, deadline, now_fn=None):
+    """Polygon 備份線：抓近兩年日期的全市場單日（只留清單代號）→ 臨時檔；TD 抓完的項目逐筆核對 → audit；
+    某日期全部核對完就刪該臨時檔。任何錯誤只記錄、跳過，不動 TD 線與需求狀態。回 {fetched, audited, cleaned, stopped, cmp_rows}。"""
+    now_fn = now_fn or (lambda: dt.datetime.now(ET))
+    today = now_fn().date()
+    cut = (today - dt.timedelta(days=POLY_DAYS)).isoformat()
+    out = {"fetched": 0, "audited": 0, "cleaned": 0, "stopped": "", "cmp_rows": []}
+    if pg is None:
+        out["stopped"] = "no_polygon_key"
+        return out
+    for job in mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}):
+        items = list(mongo.find(DB, ITEMS, {"job": job["_id"], "interval": "1day"},
+                                {"symbol": 1, "td_symbol": 1, "dates": 1, "status": 1, "audit": 1, "interval": 1,
+                                 "asset": 1, "result_file": 1, "stage": 1}))
+        sh = ((job.get("shadow") or {}).get("1day") or {})
+        done, failed, cleaned = set(sh.get("dates_done") or []), dict(sh.get("dates_failed") or {}), set(sh.get("dates_cleaned") or [])
+        plan = shadow_plan(items, done | cleaned, failed, cut)
+        for day in sorted(plan):
+            if time.monotonic() > deadline:
+                out["stopped"] = "time"
+                break
+            b = busy()
+            if b:
+                out["stopped"] = "yield"
+                log("[補抓站] Polygon 備份線讓路（有用 Polygon 的工作在跑），下次續")
+                break
+            j = pg.grouped_raw(day)
+            if j is None:
+                failed[day] = failed.get(day, 0) + 1
+            else:
+                rows = parse_grouped(j.get("results"), plan[day], day)
+                hf.add("%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, job["_id"], day), to_parquet_cols(rows, SHADOW_COLS))
+                hf.flush("repair_dry_run", "shadow %s %s %d 列" % (job["_id"], day, len(rows)))
+                done.add(day)
+                out["fetched"] += 1
+            mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"shadow.1day": {
+                "dates_done": sorted(done), "dates_failed": failed, "dates_cleaned": sorted(cleaned), "last_run": now_iso()}}})
+        # 核對：TD 已抓完（不是 pending）、還沒核對、近兩年日期的備份都到齊（或確定抓不到）
+        avail = done
+        shadow, cache = {}, {}
+        for d in sorted(avail):
+            p = "%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, job["_id"], d)
+            for r in _read_parquet_rows(hf, p, cache):
+                shadow[(r["symbol"], r["date"])] = r
+        settled = avail | {d for d, n in failed.items() if n >= SHADOW_MAX_FAIL} | cleaned
+        for it in items:
+            if it.get("status") == "pending" or it.get("audit"):
+                continue
+            ds = shadow_dates(it, cut)
+            if any(d not in settled for d in ds):
+                continue
+            td_rows = []
+            if it.get("result_file"):
+                td_rows = [r for r in _read_parquet_rows(hf, it["result_file"], cache) if r.get("symbol") == it["symbol"]]
+            a, rows = audit_item(it, td_rows, shadow, cut, today)
+            mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"audit": a}})
+            it["audit"] = a
+            out["audited"] += 1
+            out["cmp_rows"] += rows
+        # 清除：某日期在本需求裡所有相關項目都已核對 → 刪該臨時檔
+        n_clean = 0
+        for d in sorted(done):
+            if all(it.get("audit") for it in items if d in shadow_dates(it, cut)):
+                hf.delete("%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, job["_id"], d))
+                done.discard(d)
+                cleaned.add(d)
+                n_clean += 1
+        out["cleaned"] += n_clean
+        if n_clean:
+            hf.flush("repair_dry_run", "shadow 清除 %s %d 個日期" % (job["_id"], n_clean))
+            mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"shadow.1day": {
+                "dates_done": sorted(done), "dates_failed": failed, "dates_cleaned": sorted(cleaned), "last_run": now_iso()}}})
+        if out["stopped"]:
+            break
+    return out
+
+
+def to_parquet_cols(rows, cols):
+    import pandas as pd
+    b = io.BytesIO()
+    pd.DataFrame(rows, columns=cols).to_parquet(b, index=False)
+    return b.getvalue()
+
+
 # ══ 指令 ══════════════════════════════════════════════════════════
 
 def cmd_run(a):
@@ -614,7 +787,16 @@ def cmd_run(a):
     repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
     hf = RawHF(write=True, repo=repo, written_by="BC repair_fetch")
     pg = RawPolygon(log) if pg_has_key() else None
+    if pg is not None:
+        pg.PG_PAUSE = PG_SHADOW_PAUSE          # 安全第一：Polygon 每 30 秒最多 1 次
+    t0 = time.monotonic()
     s = run_jobs(mongo, td, pg, hf, log, False, a.budget_min * 60)
+    from courier import github as GH
+    sh = run_shadow(mongo, pg, hf, lambda: GH.busy_workflow(PG_GUARD), log, t0 + a.budget_min * 60)
+    if sh["cmp_rows"]:
+        write_poly(hf, sh["cmp_rows"], dt.datetime.now(ET).date().isoformat(), log)
+    log("[補抓站] Polygon 備份線：抓 %d 個日期、核對 %d 筆、清除 %d 個臨時檔%s" % (
+        sh["fetched"], sh["audited"], sh["cleaned"], ("｜" + sh["stopped"]) if sh["stopped"] else ""))
     if s["items"]:
         update_data_map(repo, "repair", MAP_DESCRIPTOR, WRITTEN_BY,
                         note="%d 張需求、%d 筆、%d credits" % (s["jobs"], s["items"], s["credits"]))
@@ -665,6 +847,11 @@ def cmd_close(a):
     mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
     if not a.job:
         sys.exit("要給需求 _id")
+    from courier.dataset import delete_local
+    from courier import keys
+    repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
+    k = delete_local(repo, "%s/%s/" % (SHADOW_PREFIX, a.job), "close %s：刪 Polygon 臨時備份" % a.job, "repair_fetch close")
+    print("已刪 Polygon 臨時備份 %d 檔" % k)
     n = mongo.delete_many(DB, ITEMS, {"job": a.job}).deleted_count
     m = mongo.delete_one(DB, JOBS, {"_id": a.job}).deleted_count
     print("已刪 FetchItems %d 筆、FetchJobs %d 筆" % (n, m))

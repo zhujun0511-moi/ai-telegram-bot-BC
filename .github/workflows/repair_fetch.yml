@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: read        # 2026-12-02 Polygon 備份線：看同倉庫用 Polygon 的工作有沒有在跑（讓路）
 
 concurrency:
   group: repair-fetch
@@ -52,6 +53,7 @@ jobs:
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
           TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
           POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
+          GITHUB_TOKEN:     ${{ github.token }}
           PYTHONUNBUFFERED: "1"
           IN_DRY:           ${{ github.event.inputs.dry_run }}
           IN_BUDGET:        ${{ github.event.inputs.budget_min }}

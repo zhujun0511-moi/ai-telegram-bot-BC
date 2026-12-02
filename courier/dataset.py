@@ -41,6 +41,18 @@ class RawHF:
         with open(p, "r", encoding="utf-8") as f:
             return f.read()
 
+    def read_bytes(self, path):
+        """2026-12-02 補抓站：讀 parquet 等二進位；沒有回 None。"""
+        from huggingface_hub import hf_hub_download
+        try:
+            p = hf_hub_download(repo_id=self.repo, filename=path, repo_type="dataset", token=self.token)
+        except Exception as e:
+            if type(e).__name__ in ("EntryNotFoundError",) or "404" in str(e):
+                return None
+            raise
+        with open(p, "rb") as f:
+            return f.read()
+
     def add(self, path, text):
         self.pending.append((path, text))
 
@@ -142,6 +154,24 @@ def upload_local(repo, files, note, written_by):
     HfApi(token=tok).create_commit(repo_id=repo, repo_type="dataset", operations=ops,
                                    commit_message="%s: %s" % (written_by, note))
     return len(ops)
+
+
+def delete_local(repo, prefix, note, written_by):
+    """2026-12-02 補抓站 close（本機窗口）：刪 dataset 某前綴下全部檔案，一次提交；回刪除檔數。
+    前綴寫死只能是 _repair/shadow/ 底下（臨時備份），避免誤刪正式數據。token 同 resolve_health_token（門內讀）。"""
+    from huggingface_hub import CommitOperationDelete, HfApi
+    if not prefix.startswith("_repair/shadow/") or prefix.rstrip("/") == "_repair/shadow":
+        raise ValueError("只能刪 _repair/shadow/<需求>/ 底下")
+    tok = resolve_health_token()
+    if not tok:
+        raise SystemExit("缺 HF_TOKEN")
+    api = HfApi(token=tok)
+    paths = [f for f in api.list_repo_files(repo_id=repo, repo_type="dataset") if f.startswith(prefix)]
+    if not paths:
+        return 0
+    api.create_commit(repo_id=repo, repo_type="dataset", operations=[CommitOperationDelete(path_in_repo=p) for p in paths],
+                      commit_message="%s: %s" % (written_by, note))
+    return len(paths)
 
 
 # ══ swing_lab/bootstrap 用 ══════════════════════════════════════════

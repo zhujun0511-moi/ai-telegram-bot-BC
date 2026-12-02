@@ -68,6 +68,10 @@ class RawPolygon:
         return self._get(f"{PG_BASE}/v2/aggs/ticker/{ticker}/range/{mult}/{span}/{frm}/{to}",
                          {"adjusted": "false", "sort": "asc", "limit": 50000})
 
+    def grouped_raw(self, day):
+        """2026-12-02 補抓站 Polygon 備份線：全市場單日、不調整（adjusted=false）原始 JSON；免費版只到近兩年。"""
+        return self._get(f"{PG_BASE}/v2/aggs/grouped/locale/us/market/stocks/{day}", {"adjusted": "false"})
+
     def all_pages(self, path, params):
         out, url, p = [], PG_BASE + path, dict(params)
         while url:

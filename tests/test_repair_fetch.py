@@ -113,6 +113,13 @@ class FakeHF:
         v = self.files.get(p)
         return v if isinstance(v, str) or v is None else None
 
+    def read_bytes(self, p):
+        v = self.files.get(p)
+        return v if isinstance(v, bytes) else None
+
+    def delete(self, p):
+        self.pending.append((p, None))
+
     def add(self, p, t):
         self.pending.append((p, t))
 
@@ -121,7 +128,10 @@ class FakeHF:
 
     def flush(self, out_dir, note):
         for p, t in self.pending:
-            self.files[p] = t
+            if t is None:
+                self.files.pop(p, None)
+            else:
+                self.files[p] = t
         self.pending, self.commits = [], self.commits + 1
 
 
@@ -358,6 +368,71 @@ d2 = M4.find_one("CommData", "FetchItems", {"symbol": "PLD.A"})
 check("帶點代號不問 Polygon（記 skipped）", d2["poly_probe"]["status"] == "skipped" and PG4.calls == 1, (d2, PG4.calls))
 check("方案限定不寫結果檔", not any(p.endswith(".parquet") for p in HF4.files))
 check("這段跑完（沒有留 pending）", M4.find_one("CommData", "FetchJobs", {"_id": "J4"})["status"] == "done")
+
+# ── Polygon 備份線：抓臨時檔、核對、全部核對完就刪；讓路；不放價格 ──
+class FakeGroupedPG:
+    def __init__(self, bad=()):
+        self.calls, self.bad = [], set(bad)
+
+    def grouped_raw(self, day):
+        self.calls.append(day)
+        if day in self.bad:
+            return None
+        res = [{"T": "AAA", "o": 10, "h": 11, "l": 9, "c": 10.5, "v": 1000},
+               {"T": "CCC", "o": 10, "h": 11, "l": 9, "c": 10.6, "v": 1000},   # CCC 收盤差約 1% → diff
+               {"T": "ZZZ", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]          # 不在清單 → 不留
+        return {"results": res}
+
+    def aggs_raw(self, *a):
+        return None
+
+
+NOW = lambda: dt.datetime(2026, 12, 2, 21, 0, tzinfo=RF.ET)   # noqa: E731
+M5 = FakeMongo()
+M5.put("FetchJobs", {"_id": "J5", "status": "running", "created_at": "x", "sources": ["td"],
+                     "stages": [{"name": "control", "gate": True, "status": "running"}, {"name": "problem"}]})
+for sym, stage, dates in [("AAA", "control", ["2023-01-17", "2025-03-03"]), ("CCC", "control", ["2025-03-03"]),
+                          ("OLD", "control", ["2023-01-17"]), ("XX-DELISTED", "control", ["2025-03-03"]),
+                          ("AAA", "problem", ["2025-03-04"])]:
+    M5.put("FetchItems", {"_id": "J5|%s|1day|%s" % (stage, sym), "job": "J5", "stage": stage, "interval": "1day",
+                          "symbol": sym, "asset": "stock", "dates": dates, "status": "pending"})
+HF5 = FakeHF()
+TD5 = FakeTD({"AAA": ["2023-01-17", "2025-03-03"], "CCC": ["2025-03-03"], "OLD": ["2023-01-17"]})
+RF.run_jobs(M5, TD5, None, HF5, log.append, False, 0, now_fn=NOW)
+busy_seq = [None, None, None]
+PG5 = FakeGroupedPG()
+out = RF.run_shadow(M5, PG5, HF5, lambda: busy_seq.pop(0) if busy_seq else None, log.append, 1e18, now_fn=NOW)
+check("備份線只抓近兩年、清單內日期（含未確認的 problem 段）", sorted(PG5.calls) == ["2025-03-03", "2025-03-04"], PG5.calls)
+it5 = {(d["stage"], d["symbol"]): d for d in M5.find("CommData", "FetchItems", {"job": "J5"})}
+a1 = it5[("control", "AAA")]["audit"]
+check("核對：AAA 吻合、只比近兩年那天", a1["status"] == "match" and a1["n"] == 1, a1)
+check("核對：CCC 收盤差 → diff", it5[("control", "CCC")]["audit"]["status"] == "diff", it5[("control", "CCC")]["audit"])
+check("核對：只有兩年前日期 → out_of_range", it5[("control", "OLD")]["audit"]["status"] == "out_of_range")
+check("核對：DELISTED → out_of_range（不抓）", it5[("control", "XX-DELISTED")]["audit"]["status"] == "out_of_range")
+check("problem 段 TD 還沒抓 → 不核對", "audit" not in it5[("problem", "AAA")])
+check("audit 不放價格", not any(k in json.dumps(a1) for k in ('"open"', '"close"', '10.5')), a1)
+fs = sorted(p for p in HF5.files if p.startswith(RF.SHADOW_PREFIX))
+check("全部核對完的日期刪臨時檔、未完成的保留", fs == [RF.SHADOW_PREFIX + "/J5/1day/2025-03-04.parquet"], fs)
+sdf = pd.read_parquet(io.BytesIO(HF5.files[fs[0]]))
+check("臨時檔只留該日清單內代號（03-04 只有 problem 段的 AAA）", sorted(sdf.symbol) == ["AAA"], list(sdf.symbol))
+check("核對列進統計（2 筆）", len(out["cmp_rows"]) == 2 and out["audited"] == 4, out["audited"])
+sh5 = M5.find_one("CommData", "FetchJobs", {"_id": "J5"})["shadow"]["1day"]
+check("Mongo 記哪些日期抓過／清過", sh5["dates_done"] == ["2025-03-04"] and sh5["dates_cleaned"] == ["2025-03-03"], sh5)
+PG6 = FakeGroupedPG()
+M6 = copy.deepcopy(M5)
+M6.update_one("CommData", "FetchJobs", {"_id": "J5"}, {"$set": {"shadow.1day.dates_done": []}})
+o6 = RF.run_shadow(M6, PG6, HF5, lambda: "raw_writer_daily.yml", log.append, 1e18, now_fn=NOW)
+check("有用 Polygon 的工作在跑 → 讓路、不打 Polygon", o6["stopped"] == "yield" and PG6.calls == [], (o6["stopped"], PG6.calls))
+st_before = M5.find_one("CommData", "FetchJobs", {"_id": "J5"})["status"]
+M7 = copy.deepcopy(M5)
+M7.update_one("CommData", "FetchJobs", {"_id": "J5"}, {"$set": {"shadow.1day.dates_done": []}})
+o7 = RF.run_shadow(M7, FakeGroupedPG(bad={"2025-03-04"}), FakeHF(), lambda: None, log.append, 1e18, now_fn=NOW)
+f7 = M7.find_one("CommData", "FetchJobs", {"_id": "J5"})["shadow"]["1day"]["dates_failed"]
+check("Polygon 失敗只記次數、不影響需求狀態", f7.get("2025-03-04") == 1 and
+      M7.find_one("CommData", "FetchJobs", {"_id": "J5"})["status"] == st_before, f7)
+check("沒有 Polygon 鑰匙 → 備份線不跑", RF.run_shadow(M5, None, HF5, lambda: None, log.append, 1e18)["stopped"] == "no_polygon_key")
+check("日線不再做 5% 抽樣", RF.poly_compare(FakePG(), {"interval": "1day", "symbol": "A"}, [{"date": "2026-01-02"}],
+                                       dt.date(2026, 1, 5), random.Random(0)) == [])
 
 # ── 工單預審辨識 fetch_request ──
 import run_tickets as RT   # noqa: E402
