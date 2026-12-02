@@ -1,0 +1,340 @@
+# -*- coding: utf-8 -*-
+"""repair_fetch.py 離線測試（假 Mongo、假 TD、假 Polygon、假 dataset；不連網）。用法：python tests/test_repair_fetch.py"""
+import copy
+import datetime as dt
+import io
+import json
+import os
+import random
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import repair_fetch as RF          # noqa: E402
+from courier import twelvedata as TDM   # noqa: E402
+
+PASS, FAIL = [], []
+
+
+def check(name, ok, info=""):
+    (PASS if ok else FAIL).append(name)
+    print(("✅ " if ok else "❌ ") + name + ("" if ok else "  ← %s" % (info,)))
+
+
+# ── 假 Mongo ──
+def _get(d, k):
+    for p in k.split("."):
+        if isinstance(d, list):
+            d = d[int(p)] if p.isdigit() and int(p) < len(d) else None
+        elif isinstance(d, dict):
+            d = d.get(p)
+        else:
+            return None
+    return d
+
+
+def _set(d, k, v):
+    ps = k.split(".")
+    for p in ps[:-1]:
+        d = d[int(p)] if isinstance(d, list) else d.setdefault(p, {})
+    if isinstance(d, list):
+        d[int(ps[-1])] = v
+    else:
+        d[ps[-1]] = v
+
+
+def _match(doc, q):
+    for k, v in (q or {}).items():
+        x = _get(doc, k)
+        if isinstance(v, dict) and "$in" in v:
+            if x not in v["$in"]:
+                return False
+        elif x != v:
+            return False
+    return True
+
+
+class R:
+    def __init__(self, n):
+        self.modified_count = self.deleted_count = n
+
+
+class FakeMongo:
+    def __init__(self):
+        self.c = {}
+
+    def col(self, db, col):
+        return self.c.setdefault((db, col), {})
+
+    def find(self, db, col, q=None, proj=None, sort=None, limit=None):
+        out = [copy.deepcopy(d) for d in self.col(db, col).values() if _match(d, q)]
+        if isinstance(sort, list):
+            out.sort(key=lambda d: tuple(str(d.get(k)) for k, _ in sort))
+        return iter(out[:limit] if limit else out)
+
+    def find_one(self, db, col, q=None, proj=None):
+        return next(self.find(db, col, q), None)
+
+    def update_one(self, db, col, q, u, upsert=False):
+        for d in self.col(db, col).values():
+            if _match(d, q):
+                for k, v in (u.get("$set") or {}).items():
+                    _set(d, k, v)
+                for k, v in (u.get("$inc") or {}).items():
+                    _set(d, k, (_get(d, k) or 0) + v)
+                for k, v in (u.get("$push") or {}).items():
+                    lst = _get(d, k) or []
+                    lst.append(v)
+                    _set(d, k, lst)
+                return R(1)
+        return R(0)
+
+    def delete_many(self, db, col, q):
+        c = self.col(db, col)
+        ks = [k for k, d in c.items() if _match(d, q)]
+        for k in ks:
+            del c[k]
+        return R(len(ks))
+
+    def delete_one(self, db, col, q):
+        return self.delete_many(db, col, q)
+
+    def db_stats(self, db):
+        return {"dataSize": 50e6}
+
+    def put(self, col, doc):
+        self.col("CommData", col)[doc["_id"]] = doc
+
+
+class FakeHF:
+    def __init__(self):
+        self.files, self.pending, self.commits = {}, [], 0
+
+    def read(self, p):
+        v = self.files.get(p)
+        return v if isinstance(v, str) or v is None else None
+
+    def add(self, p, t):
+        self.pending.append((p, t))
+
+    def list_files(self):
+        return set(self.files)
+
+    def flush(self, out_dir, note):
+        for p, t in self.pending:
+            self.files[p] = t
+        self.pending, self.commits = [], self.commits + 1
+
+
+def td_values(interval, dates):
+    out = []
+    for d in dates:
+        if interval == "1day":
+            out.append({"datetime": d, "open": "10", "high": "11", "low": "9", "close": "10.5", "volume": "1000"})
+        else:
+            for hm in ("09:25", "09:30", "15:55", "16:00"):
+                out.append({"datetime": "%s %s:00" % (d, hm), "open": "10", "high": "11", "low": "9", "close": "10.5",
+                            "volume": "100"})
+    return out
+
+
+class FakeTD:
+    def __init__(self, have, usage=0, quota_after=None, error_syms=()):
+        self.have, self.u, self.calls, self.quota_after, self.err = have, usage, 0, quota_after, set(error_syms)
+
+    def usage(self):
+        return self.u
+
+    def series(self, sym, interval, a, b):
+        if self.quota_after is not None and self.calls >= self.quota_after:
+            return "quota_day", None
+        self.calls += 1
+        self.u += 1
+        if sym in self.err:
+            return "error", None
+        ds = [d for d in self.have.get(sym, []) if a <= d <= b]
+        return ("ok", td_values(interval, ds)) if ds else ("not_found", None)
+
+
+class FakePG:
+    def __init__(self):
+        self.calls = 0
+
+    def aggs_raw(self, sym, mult, span, a, b):
+        self.calls += 1
+        res = []
+        d = dt.date.fromisoformat(a)
+        while d <= dt.date.fromisoformat(b):
+            t = dt.datetime.combine(d, dt.time(0, 0), tzinfo=RF.ET) if span == "day" else \
+                dt.datetime.combine(d, dt.time(9, 30), tzinfo=RF.ET)
+            res.append({"t": int(t.timestamp() * 1000), "o": 10.0, "h": 11.0, "l": 9.0, "c": 10.5 * 1.0004, "v": 1100})
+            d += dt.timedelta(days=1)
+        return {"results": res}
+
+
+# ── 純函數 ──
+check("帶 -DELISTED 無 td_symbol → 不抓", RF.fetch_symbol({"symbol": "ABC-DELISTED"}) is None)
+check("有 td_symbol 用 td_symbol", RF.fetch_symbol({"symbol": "ABC-DELISTED", "td_symbol": "ABC"}) == "ABC")
+check("5 分 2020 前算超出深度", RF.split_dates({"interval": "5min", "dates": ["2019-06-03", "2021-01-04"]}) ==
+      (["2021-01-04"], ["2019-06-03"]))
+ch = RF.plan_chunks("5min", ["2025-01-02", "2025-02-03", "2025-04-30", "2025-05-01"])
+check("5 分按 84 天切段", ch == [("2025-01-02", "2025-02-03"), ("2025-04-30", "2025-05-01")], ch)
+check("日線一段", RF.plan_chunks("1day", ["2023-01-17", "2025-07-23"]) == [("2023-01-17", "2025-07-23")])
+job = {"_id": "J", "stages": [{"name": "control", "gate": True}, {"name": "problem"}], "sources": ["td"]}
+check("需求格式對", RF.validate_job(job) == [])
+check("sources 只收 td", RF.validate_job(dict(job, sources=["polygon"])) != [])
+check("段名重複擋", RF.validate_job(dict(job, stages=[{"name": "a"}, {"name": "a"}])) != [])
+items = [{"symbol": "AAA", "stage": "control", "interval": "1day", "dates": ["2025-03-03", "2025-03-05"]},
+         {"symbol": "BBB-DELISTED", "stage": "control", "interval": "1day", "dates": ["2023-01-17"]},
+         {"symbol": "CCC", "stage": "nope", "interval": "1day", "dates": ["2023-01-17"]},
+         {"symbol": "DDD", "stage": "problem", "interval": "5min", "dates": ["2019-01-02", "2025-03-04"]}]
+e = RF.estimate(job, items)
+check("預審：credits（AAA 1＋DDD 1）", e["credits"] == 2, e)
+check("預審：格式錯 1、無對應 1、超出深度 1", (e["bad_items"], e["no_symbol_map"], e["out_of_range"]) == (1, 1, 1), e)
+check("active_stage：未開始→跑第 0 段", RF.active_stage(job) == (0, "run"))
+j2 = copy.deepcopy(job)
+j2["stages"][0]["status"] = "wait_ack"
+check("active_stage：等確認", RF.active_stage(j2) == (0, "wait"))
+j2["stages"][0]["ack"] = True
+check("active_stage：已確認→advance", RF.active_stage(j2) == (0, "advance"))
+rows, got = RF.parse_td("5min", td_values("5min", ["2025-03-04"]), ["2025-03-04"])
+check("5 分只收 09:30～15:55", [r["timestamp"][11:16] for r in rows] == ["09:30", "15:55"], rows)
+check("5 分時間帶美東時區", rows[0]["timestamp"].endswith("-05:00"), rows[0]["timestamp"])
+rows, got = RF.parse_td("1day", td_values("1day", ["2025-03-03", "2025-03-04"]), ["2025-03-03"])
+check("日線只收要的日期", got == {"2025-03-03"} and len(rows) == 1)
+
+# ── Budget ──
+class U:
+    def __init__(self, seq):
+        self.seq = list(seq)
+
+    def usage(self):
+        return self.seq.pop(0) if self.seq else None
+
+
+b = RF.Budget(U([598]), cap=600)
+check("額度 598 可再抓", b.ok())
+b.spent(2)
+check("自算到 600 停", not b.ok())
+b = RF.Budget(U([None]), cap=600)
+check("查不到用量時用自己的計數", b.ok() and b.base == 0)
+
+# ── 門內 RepairTD：錯誤分類、例外不帶網址 ──
+logs = []
+
+
+class Resp:
+    def __init__(self, j):
+        self.j = j
+
+    def json(self):
+        return self.j
+
+
+seq = [{"status": "error", "code": 404, "message": "**symbol** not found"}]
+td = TDM.RepairTD(logs.append, sleep=lambda s: None, get=lambda *a, **k: Resp(seq.pop(0)))
+td.key = "x"
+check("TD 404 → not_found", td.series("X", "1day", "2025-01-02", "2025-01-03") == ("not_found", None))
+td = TDM.RepairTD(logs.append, sleep=lambda s: None,
+                  get=lambda *a, **k: Resp({"status": "error", "code": 429, "message": "run out of API credits for the day"}))
+check("TD 當日額度用盡 → quota_day", td.series("X", "1day", "2025-01-02", "2025-01-03")[0] == "quota_day")
+
+
+def boom(*a, **k):
+    raise ValueError("https://api.twelvedata.com/time_series?apikey=SECRET")
+
+
+td = TDM.RepairTD(logs.append, sleep=lambda s: None, get=boom)
+td.series("X", "1day", "2025-01-02", "2025-01-03")
+check("例外訊息不印網址與鑰匙", logs and not any("SECRET" in m or "http" in m for m in logs), logs)
+
+# ── 整體流程 ──
+M = FakeMongo()
+M.put("Tickets", {"_id": "T1", "to": "datacenter", "status": "working", "round": 1, "replies": [], "type": "fetch_request"})
+M.put("FetchJobs", {"_id": "J1", "ticket": "T1", "status": "draft", "priority": 5, "created_at": "2026-12-03",
+                    "stages": [{"name": "control", "gate": True}, {"name": "problem"}], "sources": ["td"]})
+for it in [{"symbol": "AAA", "stage": "control", "interval": "1day", "dates": ["2025-03-03", "2025-03-05"]},
+           {"symbol": "BBB-DELISTED", "stage": "control", "interval": "1day", "dates": ["2025-03-03"]},
+           {"symbol": "CCC", "stage": "control", "interval": "1day", "dates": ["2025-03-03", "2025-03-05"]},
+           {"symbol": "EEE", "stage": "control", "interval": "1day", "dates": ["2025-03-03"]},
+           {"symbol": "DDD", "stage": "problem", "interval": "5min", "dates": ["2025-03-04"]}]:
+    M.put("FetchItems", dict(it, _id="J1|%s|%s|%s" % (it["stage"], it["interval"], it["symbol"]), job="J1",
+                             asset="stock", status="pending"))
+log = []
+RF.do_precheck(M, log.append, False, 50.0)
+j = M.find_one("CommData", "FetchJobs", {"_id": "J1"})
+check("預審寫入 estimate", j["estimate"]["credits"] == 4 and j["status"] == "draft", j.get("estimate"))
+check("預審在工單追加 progress", len(M.find_one("CommData", "Tickets", {"_id": "T1"})["replies"]) == 1)
+check("預審第二次內容沒變不重寫", RF.do_precheck(M, log.append, False, 50.0) == 0)
+check("日誌不印代號", not any(s in "".join(log) for s in ("AAA", "CCC", "DDD")), log)
+
+TD = FakeTD({"AAA": ["2025-03-03", "2025-03-05"], "CCC": ["2025-03-03"], "DDD": ["2025-03-04"]})
+HF = FakeHF()
+s = RF.run_jobs(M, TD, FakePG(), HF, log.append, False, 0, rnd=random.Random(1))
+check("draft 不開抓", TD.calls == 0 and s["items"] == 0, s)
+
+M.update_one("CommData", "FetchJobs", {"_id": "J1"}, {"$set": {"status": "queued"}})
+s = RF.run_jobs(M, TD, FakePG(), HF, log.append, False, 0, rnd=random.Random(1))
+it = {d["symbol"]: d for d in M.find("CommData", "FetchItems", {"job": "J1"})}
+check("ok", it["AAA"]["status"] == "ok" and it["AAA"]["n_bars"] == 2, it["AAA"])
+check("DELISTED 不花額度記 no_symbol_map", it["BBB-DELISTED"]["reason"] == "no_symbol_map" and it["BBB-DELISTED"]["credits"] == 0)
+check("partial 記缺的日子", it["CCC"]["status"] == "partial" and it["CCC"]["missing_dates"] == ["2025-03-05"], it["CCC"])
+check("TD 沒有 → missing not_found", it["EEE"]["status"] == "missing" and it["EEE"]["reason"] == "not_found")
+check("gate 段跑完 → wait_ack，下一段不跑", M.find_one("CommData", "FetchJobs", {"_id": "J1"})["status"] == "wait_ack"
+      and it["DDD"]["status"] == "pending", s)
+pq = [p for p in HF.files if p.endswith(".parquet")]
+check("數據寫 dataset、Mongo 只記路徑", len(pq) == 1 and it["AAA"]["result_file"] == pq[0] and "open" not in it["AAA"], pq)
+import pandas as pd   # noqa: E402
+df = pd.read_parquet(io.BytesIO(HF.files[pq[0]]))
+check("parquet 欄位與列數", list(df.columns) == RF.COLS and len(df) == 3, df.shape)
+man = json.loads(HF.files["_repair/results/J1/manifest.json"])
+check("manifest 記 sha256", man["files"][pq[0]]["rows"] == 3 and len(man["files"][pq[0]]["sha256"]) == 64)
+
+s = RF.run_jobs(M, TD, FakePG(), HF, log.append, False, 0, rnd=random.Random(1))
+check("沒確認就不進下一段", it["DDD"]["status"] == "pending" and s["items"] == 0)
+M.update_one("CommData", "FetchJobs", {"_id": "J1"}, {"$set": {"stages.0.ack": True}})
+RF.POLY_SAMPLE = 1.0
+s = RF.run_jobs(M, TD, FakePG(), HF, log.append, False, 0, rnd=random.Random(1),
+                now_fn=lambda: dt.datetime(2026, 1, 5, 21, 0, tzinfo=RF.ET))
+j = M.find_one("CommData", "FetchJobs", {"_id": "J1"})
+d = M.find_one("CommData", "FetchItems", {"symbol": "DDD"})
+check("確認後跑下一段、全部完成", d["status"] == "ok" and d["n_bars"] == 2 and j["stages"][0]["status"] == "done", (d, j["stages"]))
+s2 = RF.run_jobs(M, TD, FakePG(), HF, log.append, False, 0)
+check("全部段完成 → done", M.find_one("CommData", "FetchJobs", {"_id": "J1"})["status"] == "done")
+cmp = [p for p in HF.files if p.startswith("_repair/poly_vs_td/rows/")]
+summ = json.loads(HF.files["_repair/poly_vs_td/summary.json"])
+g = summ["groups"].get("5min|stock") or {}
+check("Polygon 伴隨比對寫 dataset＋統計", cmp and g.get("n") == 1 and g["close"]["within_0.05%"] == 1.0
+      and abs(g["volume_ratio_pg_over_td"]["median"] - 11.0) < 1e-9, summ)
+
+# ── 額度上限、當日用盡 ──
+M2 = FakeMongo()
+M2.put("FetchJobs", {"_id": "J2", "status": "queued", "stages": [{"name": "s"}], "sources": ["td"], "created_at": "x"})
+for k in range(5):
+    M2.put("FetchItems", {"_id": "J2|s|1day|S%d" % k, "job": "J2", "stage": "s", "interval": "1day", "symbol": "S%d" % k,
+                          "dates": ["2025-03-03"], "status": "pending"})
+TD2 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, usage=598)
+s = RF.run_jobs(M2, TD2, None, FakeHF(), log.append, False, 0)
+check("用量到 600 停、留 pending 隔晚續", s["stopped"] == "td_cap" and TD2.calls == 2 and
+      sum(1 for _ in M2.find("CommData", "FetchItems", {"status": "pending"})) == 3, (s, TD2.calls))
+TD3 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, quota_after=1)
+s = RF.run_jobs(M2, TD3, None, FakeHF(), log.append, False, 0)
+check("TD 回當日用盡就停", s["stopped"] == "td_quota_day" and
+      sum(1 for _ in M2.find("CommData", "FetchItems", {"status": "pending"})) == 2, s)
+
+# ── TD 一般錯誤：留 pending 重試，第 3 次記 missing ──
+M3 = FakeMongo()
+M3.put("FetchJobs", {"_id": "J3", "status": "queued", "stages": [{"name": "s"}], "sources": ["td"], "created_at": "x"})
+M3.put("FetchItems", {"_id": "J3|s|1day|ERR", "job": "J3", "stage": "s", "interval": "1day", "symbol": "ERR",
+                      "dates": ["2025-03-03"], "status": "pending"})
+for n in range(3):
+    RF.run_jobs(M3, FakeTD({}, error_syms={"ERR"}), None, FakeHF(), log.append, False, 0)
+d = M3.find_one("CommData", "FetchItems", {"symbol": "ERR"})
+check("錯誤重試 3 晚後記 missing／error", d["status"] == "missing" and d["reason"] == "error" and d["attempts"] == 3, d)
+
+# ── 工單預審辨識 fetch_request ──
+import run_tickets as RT   # noqa: E402
+v = RT.classify({"type": "fetch_request"}, {})
+check("run_tickets 把 fetch_request 交給補抓站", v[0] == "needs_human" and v[1] == "fetch_request", v)
+
+print("\n通過 %d、失敗 %d" % (len(PASS), len(FAIL)))
+sys.exit(1 if FAIL else 0)

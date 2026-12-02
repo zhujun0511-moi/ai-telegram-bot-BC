@@ -63,6 +63,11 @@ class RawPolygon:
         return self._get(f"{PG_BASE}/v2/aggs/ticker/{ticker}/range/1/day/{frm}/{to}",
                          {"adjusted": "false", "sort": "asc", "limit": 5000})
 
+    def aggs_raw(self, ticker, mult, span, frm, to):
+        """2026-12-02 補抓站伴隨比對：不調整 K 線原始 JSON（span＝day／minute）。"""
+        return self._get(f"{PG_BASE}/v2/aggs/ticker/{ticker}/range/{mult}/{span}/{frm}/{to}",
+                         {"adjusted": "false", "sort": "asc", "limit": 50000})
+
     def all_pages(self, path, params):
         out, url, p = [], PG_BASE + path, dict(params)
         while url:

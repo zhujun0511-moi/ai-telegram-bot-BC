@@ -1,0 +1,62 @@
+name: Repair Fetch (補抓站)
+
+# 2026-12-02 新增（Jun「在 BC 單獨建一個模塊專職於此……做成常備的部分」）：
+# 本地端在 Mongo 提需求（CommData.Tickets type=fetch_request＋FetchJobs＋FetchItems），這裡每晚預審、
+# Jun 確認（窗口設 queued）後才抓；TWELVE_KEY 當天用量到 600 就停（第二把不用）；抓到的數據寫 dataset `_repair/results/`。
+# Polygon 只做隨機伴隨比對（_repair/poly_vs_td/）。由夜間鏈跑完所有步驟後觸發（不等結果；夜間鏈的凌晨保底也會觸發），
+# 不另設 cron：免得和 raw_writer 同時用 TWELVE_KEY 撞每分鐘額度。可手動觸發。
+# 登記：MongoDB_Standard_v3「2026-12-02 新增登記」。公開 repo：日誌只印數量，不印代號、不印價格。
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1＝只預審、不寫 Mongo、不抓"
+        required: false
+        default: "0"
+      budget_min:
+        description: "本次時間上限（分鐘）"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repair-fetch
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pymongo requests pytz huggingface_hub pandas pyarrow
+
+      - name: Offline tests
+        run: python tests/test_repair_fetch.py
+
+      - name: Run
+        env:
+          MONGO_URI:        ${{ secrets.MONGO_URI }}
+          HF_TOKEN:         ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
+          TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
+          POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
+          PYTHONUNBUFFERED: "1"
+          IN_DRY:           ${{ github.event.inputs.dry_run }}
+          IN_BUDGET:        ${{ github.event.inputs.budget_min }}
+        run: |
+          if ! [[ "${IN_BUDGET:-300}" =~ ^[0-9]{1,3}$ ]]; then echo "budget_min 要是數字"; exit 1; fi
+          ARGS="run --budget-min ${IN_BUDGET:-300}"
+          if [ "$IN_DRY" = "1" ]; then ARGS="$ARGS --dry-run"; fi
+          python repair_fetch.py $ARGS

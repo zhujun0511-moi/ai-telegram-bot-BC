@@ -1,0 +1,671 @@
+# -*- coding: utf-8 -*-
+"""
+repair_fetch.py — 補抓站：常備的外部源補抓機制（2026-12-02，Jun「在 BC 單獨建一個模塊專職於此……做成常備的部分」）
+
+登記：MongoDB_Standard_v3「2026-12-02 新增登記」；指導文件 handoff_subsystem_repair_fetch.md；給本地端的規格
+      Shared `規格_補抓站fetch_request_給本地端_20261202.md`。
+分工（Jun 12-02）：工單、清單、狀態放 Mongo（CommData.Tickets／FetchJobs／FetchItems，結案即刪）；
+      **抓到的數據放 dataset**（_repair/results/），本地端直接讀；Mongo 不放價格。
+做什麼（run，夜間鏈最後一步＋cron 保底）：
+  1. 預審：status=draft 的需求，核格式、算規模（支數、筆數、預估 credits／晚數、超出深度、無代號對應）→ FetchJobs.estimate，
+     並在工單追加一則 progress。沒有 Jun 確認（窗口設 queued）不開抓。
+  2. 執行：queued／running 的需求按 priority、created_at 跑當前段；同支同級別同段一次請求蓋住所有日期
+     （5 分每 84 個日曆天一段）。TWELVE_KEY 當天用量（/api_usage）到 TD_CAP 就停，隔晚續跑。
+  3. 關卡：gate 段跑完 → wait_ack；本地端寫 stages[i].ack=true 後下一晚進下一段。
+  4. 寫出順序：先把數據 commit 到 dataset，**之後**才更新 FetchItems 狀態（中途斷掉頂多重抓，不會有「狀態 ok 但沒數據」）。
+  5. Polygon 伴隨比對（Jun 12-02）：TD 抓到的近兩年項目隨機抽 POLY_SAMPLE，同範圍抓 Polygon 比開高低收量，
+     逐筆寫 _repair/poly_vs_td/rows/，累計寫 summary.json；Polygon 只比對、不交付。
+本機（數據中心窗口）指令：status、queue <job>（Jun 確認後）、close <job>（提出方收妥後刪 FetchJobs／FetchItems）。
+公開 repo：日誌只印數量，不印代號、不印價格。Python 3.9 相容。
+"""
+import argparse
+import datetime as dt
+import hashlib
+import io
+import json
+import random
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+DB, JOBS, ITEMS, TICKETS = "CommData", "FetchJobs", "FetchItems", "Tickets"
+INTERVALS = ("1day", "5min")
+SOURCES = ("td",)
+TD_CAP = 600                 # 每個額度日 TWELVE_KEY current_usage 上限（Jun 12-02）
+TD_NIGHT = 550               # 估晚數用（實際上限 600，留一點給重試）
+USAGE_EVERY = 20             # 每幾次請求重查一次 /api_usage
+TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）
+SPAN_DAYS = {"1day": 6000, "5min": 84}   # 一次請求的日曆天上限（5000 根以內）
+MONGO_CAP_MB = 400
+POLY_SAMPLE = 0.05
+POLY_DAYS = 730
+FLUSH_ITEMS = 150
+MAX_ATTEMPTS = 3             # TD 回非「查無資料」錯誤時，最多跑幾晚
+RESULT_PREFIX = "_repair/results"
+POLY_PREFIX = "_repair/poly_vs_td"
+COLS = ["asset", "symbol", "interval", "stage", "date", "timestamp", "open", "high", "low", "close", "volume", "source"]
+WRITTEN_BY = "repair_fetch.py"
+MAP_DESCRIPTOR = {
+    "root": "_repair",
+    "path_template": RESULT_PREFIX + "/{job}/{stage}/{YYYYMMDD_HHMM}.parquet；" + POLY_PREFIX + "/rows/{date}.csv",
+    "source": "TwelveData time_series（adjust=none，America/New_York）；Polygon aggs（adjusted=false，只做比對）",
+    "cols": COLS,
+    "write_mode": "每晚每段一個 parquet，不覆寫；results/<job>/manifest.json 記 sha256／筆數；poly_vs_td 每日一檔＋summary.json",
+    "expected_writers": ["repair_fetch.py(BC，repair_fetch.yml／nightly_chain)"],
+    "expected_readers": ["本地端（補抓結果）", "數據中心窗口（Polygon 比對統計）"],
+}
+
+
+def now_iso(now=None):
+    return (now or dt.datetime.now(ET)).isoformat(timespec="seconds")
+
+
+def _d(s):
+    try:
+        return dt.date.fromisoformat(str(s)[:10])
+    except ValueError:
+        return None
+
+
+# ══ 純函數（離線測試）══════════════════════════════════════════════
+
+def validate_job(job):
+    errs = []
+    st = job.get("stages")
+    if not isinstance(st, list) or not st or not all(isinstance(s, dict) and s.get("name") for s in st):
+        errs.append("stages 要是非空陣列，每段要有 name")
+    elif len({s["name"] for s in st}) != len(st):
+        errs.append("stages 名稱重複")
+    src = job.get("sources") or ["td"]
+    if any(s not in SOURCES for s in src):
+        errs.append("sources 目前只接受 td")
+    return errs
+
+
+def validate_item(item, stage_names):
+    if item.get("interval") not in INTERVALS:
+        return "interval 只能 1day／5min"
+    if item.get("stage") not in stage_names:
+        return "stage 不在 stages 裡"
+    if not item.get("symbol"):
+        return "缺 symbol"
+    ds = item.get("dates")
+    if not isinstance(ds, list) or not ds or any(_d(x) is None for x in ds):
+        return "dates 要是 YYYY-MM-DD 陣列"
+    return None
+
+
+def fetch_symbol(item):
+    """TD 用的代號；帶 -DELISTED 又沒給 td_symbol → None（不猜，免得抓到沿用同代號的別家）。"""
+    if item.get("td_symbol"):
+        return item["td_symbol"]
+    sym = item.get("symbol") or ""
+    return None if "-DELISTED" in sym.upper() else sym
+
+
+def split_dates(item):
+    """→ (可抓日期, 超出深度日期)。"""
+    ds = sorted(set(str(x)[:10] for x in item.get("dates") or []))
+    if item.get("interval") == "5min":
+        return [x for x in ds if x >= TD_5MIN_FROM], [x for x in ds if x < TD_5MIN_FROM]
+    return ds, []
+
+
+def plan_chunks(interval, dates):
+    """排好序的日期 → [(起, 訖)]，每段日曆跨度 ≤ SPAN_DAYS。"""
+    out, cur = [], []
+    span = SPAN_DAYS[interval]
+    for x in sorted(dates):
+        if cur and (_d(x) - _d(cur[0])).days > span:
+            out.append((cur[0], cur[-1]))
+            cur = []
+        cur.append(x)
+    if cur:
+        out.append((cur[0], cur[-1]))
+    return out
+
+
+def item_credits(item):
+    if fetch_symbol(item) is None:
+        return 0
+    ok, _ = split_dates(item)
+    return len(plan_chunks(item["interval"], ok)) if ok else 0
+
+
+def estimate(job, items, now=None):
+    names = [s["name"] for s in job.get("stages") or [] if isinstance(s, dict)]
+    errs = validate_job(job)
+    bad, credits, nomap, oor, n_dates = 0, 0, 0, 0, 0
+    per_stage = {}
+    for it in items:
+        if validate_item(it, names):
+            bad += 1
+            continue
+        c = item_credits(it)
+        ok, out = split_dates(it)
+        credits += c
+        n_dates += len(ok) + len(out)
+        oor += len(out)
+        if fetch_symbol(it) is None:
+            nomap += len(ok)
+        ps = per_stage.setdefault(it["stage"], {"items": 0, "credits": 0})
+        ps["items"] += 1
+        ps["credits"] += c
+    return {"at": now_iso(now), "errors": errs, "bad_items": bad, "items": len(items),
+            "symbols": len({it.get("symbol") for it in items}), "symbol_dates": n_dates,
+            "credits": credits, "nights": -(-credits // TD_NIGHT) if credits else 0,
+            "out_of_range": oor, "no_symbol_map": nomap, "per_stage": per_stage}
+
+
+def active_stage(job):
+    """→ (段索引, 動作)：動作 run＝跑這段；advance＝這段已確認，可標 done 後往下；wait＝等確認；done＝全部完成。"""
+    for i, s in enumerate(job.get("stages") or []):
+        stt = s.get("status") or "pending"
+        if stt == "done":
+            continue
+        if stt == "wait_ack":
+            return (i, "advance") if s.get("ack") else (i, "wait")
+        return i, "run"
+    return None, "done"
+
+
+def parse_td(interval, values, want):
+    """TD values → (列, 拿到的日期)。只收 want 裡的日期；5 分只收 09:30～15:55 開始的 K。"""
+    want, rows, got = set(want), [], set()
+    for v in values or []:
+        ts = str(v.get("datetime") or "")
+        day = ts[:10]
+        if day not in want:
+            continue
+        if interval == "5min":
+            hm = ts[11:16]
+            if not ("09:30" <= hm <= "15:55"):
+                continue
+            t = dt.datetime.fromisoformat(ts).replace(tzinfo=ET).isoformat()
+        else:
+            t = ""
+        try:
+            row = {"date": day, "timestamp": t, "open": float(v["open"]), "high": float(v["high"]),
+                   "low": float(v["low"]), "close": float(v["close"]), "volume": float(v.get("volume") or 0)}
+        except (KeyError, TypeError, ValueError):
+            continue
+        rows.append(row)
+        got.add(day)
+    return rows, got
+
+
+def parse_pg(interval, results, want):
+    want, out = set(want), {}
+    for r in results or []:
+        t = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc).astimezone(ET)
+        day = t.date().isoformat()
+        if day not in want:
+            continue
+        if interval == "5min":
+            if not ("09:30" <= t.strftime("%H:%M") <= "15:55"):
+                continue
+            key = (day, t.isoformat())
+        else:
+            key = (day, "")
+        out[key] = {"open": r.get("o"), "high": r.get("h"), "low": r.get("l"), "close": r.get("c"), "volume": r.get("v")}
+    return out
+
+
+def compare_rows(item, td_rows, pg_map, day):
+    out = []
+    for r in td_rows:
+        p = pg_map.get((r["date"], r["timestamp"]))
+        if not p:
+            continue
+        row = {"run_date": day, "asset": item.get("asset", ""), "symbol": item["symbol"], "interval": item["interval"],
+               "date": r["date"], "timestamp": r["timestamp"]}
+        for k in ("open", "high", "low", "close"):
+            row["d_" + k] = (p[k] / r[k] - 1) if (p.get(k) and r[k]) else None
+        row["vol_ratio"] = (p["volume"] / r["volume"]) if (p.get("volume") and r["volume"]) else None
+        out.append(row)
+    return out
+
+
+def _q(xs, q):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(q * (len(xs) - 1) + 0.5))] if xs else None
+
+
+def summarize(rows):
+    """逐筆比對 → 按 (interval, asset) 分組統計。"""
+    groups = {}
+    for r in rows:
+        groups.setdefault("%s|%s" % (r["interval"], r["asset"] or "?"), []).append(r)
+    out = {}
+    for g, rs in sorted(groups.items()):
+        s = {"n": len(rs), "symbols": len({r["symbol"] for r in rs})}
+        for k in ("open", "high", "low", "close"):
+            xs = [abs(float(r["d_" + k])) for r in rs if r.get("d_" + k) not in (None, "")]
+            s[k] = {"n": len(xs), "within_0.05%": (sum(x <= 0.0005 for x in xs) / len(xs)) if xs else None,
+                    "within_0.1%": (sum(x <= 0.001 for x in xs) / len(xs)) if xs else None,
+                    "median_abs": _q(xs, 0.5), "p95_abs": _q(xs, 0.95)}
+        vs = [float(r["vol_ratio"]) for r in rs if r.get("vol_ratio") not in (None, "")]
+        s["volume_ratio_pg_over_td"] = {"n": len(vs), "median": _q(vs, 0.5), "p05": _q(vs, 0.05), "p95": _q(vs, 0.95),
+                                        "within_2%": (sum(abs(v - 1) <= 0.02 for v in vs) / len(vs)) if vs else None}
+        out[g] = s
+    return out
+
+
+def to_parquet(rows):
+    import pandas as pd
+    b = io.BytesIO()
+    pd.DataFrame(rows, columns=COLS).to_parquet(b, index=False)
+    return b.getvalue()
+
+
+def to_csv(rows, cols):
+    import csv
+    b = io.StringIO()
+    w = csv.DictWriter(b, fieldnames=cols, extrasaction="ignore", lineterminator="\n")
+    w.writeheader()
+    for r in rows:
+        w.writerow(r)
+    return b.getvalue()
+
+
+CMP_COLS = ["run_date", "asset", "symbol", "interval", "date", "timestamp", "d_open", "d_high", "d_low", "d_close",
+            "vol_ratio"]
+
+
+# ══ 執行 ══════════════════════════════════════════════════════════
+
+class Budget:
+    """TWELVE_KEY 當天用量守門：每 USAGE_EVERY 次請求重查 /api_usage；查不到就用自己的計數保守估。"""
+
+    def __init__(self, td, cap=TD_CAP, log=print):
+        self.td, self.cap, self.log = td, cap, log
+        self.base, self.since = None, 0
+
+    def refresh(self):
+        u = self.td.usage()
+        if u is not None:
+            self.base, self.since = u, 0
+        elif self.base is None:
+            self.base = 0
+
+    def ok(self):
+        if self.base is None or self.since >= USAGE_EVERY:
+            self.refresh()
+        return self.base + self.since < self.cap
+
+    def spent(self, n=1):
+        self.since += n
+
+
+def mongo_mb(mongo):
+    tot = 0
+    for db in ("StockData", "CommData", "FractalRadar"):
+        try:
+            tot += mongo.db_stats(db).get("dataSize", 0)
+        except Exception:
+            pass
+    return tot / 1e6
+
+
+def ticket_progress(mongo, job, note, body=None):
+    from run_tickets import progress_update
+    tid = job.get("ticket")
+    if not tid:
+        return False
+    t = mongo.find_one(DB, TICKETS, {"_id": tid})
+    if not t or t.get("status") != "working" or t.get("to") != "datacenter":
+        return False
+    q, u = progress_update(t, note, now_iso(), body)
+    return mongo.update_one(DB, TICKETS, q, u).modified_count == 1
+
+
+def do_precheck(mongo, log, dry_run, cap_mb):
+    n = 0
+    for job in mongo.find(DB, JOBS, {"status": "draft"}):
+        items = list(mongo.find(DB, ITEMS, {"job": job["_id"]}, {"symbol": 1, "stage": 1, "interval": 1, "dates": 1,
+                                                                 "td_symbol": 1}))
+        est = estimate(job, items)
+        est["mongo_mb"] = round(cap_mb, 1)
+        est["capacity_block"] = cap_mb > MONGO_CAP_MB
+        old = job.get("estimate") or {}
+        if old.get("items") == est["items"] and old.get("credits") == est["credits"] and old.get("errors") == est["errors"]:
+            continue
+        n += 1
+        log("[補抓站] 預審 1 張：%d 筆、%d 支、約 %d credits、約 %d 晚、格式錯 %d、超出深度 %d、無代號對應 %d" % (
+            est["items"], est["symbols"], est["credits"], est["nights"], est["bad_items"], est["out_of_range"],
+            est["no_symbol_map"]))
+        if dry_run:
+            continue
+        mongo.update_one(DB, JOBS, {"_id": job["_id"], "status": "draft"}, {"$set": {"estimate": est, "updated_at": now_iso()}})
+        note = ("補抓站預審：%d 筆（%d 支、%d 個代號×日），預估 %d credits、約 %d 晚；超出 TD 深度 %d 個代號×日、"
+                "無代號對應 %d 個代號×日；格式錯 %d 筆%s。等 Jun 確認後開抓。") % (
+            est["items"], est["symbols"], est["symbol_dates"], est["credits"], est["nights"], est["out_of_range"],
+            est["no_symbol_map"], est["bad_items"], ("；需求格式：" + "；".join(est["errors"])) if est["errors"] else "")
+        if est["capacity_block"]:
+            note += "⚠️ Mongo 目前約 %.0f MB，超過 %d MB 守門，暫不收新清單。" % (cap_mb, MONGO_CAP_MB)
+        ticket_progress(mongo, job, note, {"estimate": est})
+    return n
+
+
+class Sink:
+    """一段的待寫數據＋待更新的 Item 狀態；flush 先 commit dataset，再更新 Mongo。"""
+
+    def __init__(self, hf, mongo, job, stage, stamp, dry_run, log):
+        self.hf, self.mongo, self.job, self.stage, self.stamp = hf, mongo, job, stage, stamp
+        self.dry_run, self.log = dry_run, log
+        self.rows, self.updates, self.part = [], [], 0
+
+    def path(self):
+        return "%s/%s/%s/%s%s.parquet" % (RESULT_PREFIX, self.job["_id"], self.stage, self.stamp,
+                                          "" if self.part == 0 else "_%d" % self.part)
+
+    def flush(self):
+        if not self.updates:
+            return
+        p = None
+        if self.rows:
+            p = self.path()
+            data = to_parquet(self.rows)
+            raw = self.hf.read("%s/%s/manifest.json" % (RESULT_PREFIX, self.job["_id"]))
+            man = json.loads(raw) if raw else {"job": self.job["_id"], "files": {}}
+            man["files"][p] = {"sha256": hashlib.sha256(data).hexdigest(), "rows": len(self.rows), "stage": self.stage,
+                               "at": now_iso()}
+            self.hf.add(p, data)
+            self.hf.add("%s/%s/manifest.json" % (RESULT_PREFIX, self.job["_id"]),
+                        json.dumps(man, ensure_ascii=False, indent=1))
+            self.hf.flush("repair_dry_run", "%s %s %d 列" % (self.job["_id"], self.stage, len(self.rows)))
+        for _id, st in self.updates:
+            if st.get("n_bars") and p:
+                st["result_file"] = p
+            if not self.dry_run:
+                self.mongo.update_one(DB, ITEMS, {"_id": _id}, {"$set": st})
+        self.rows, self.updates = [], []
+        self.part += 1
+
+
+def fetch_item(td, item, log):
+    """→ (Item 新狀態, 列, credits)；quota_day 時回 (None, None, n)。"""
+    sym = fetch_symbol(item)
+    ok_dates, out = split_dates(item)
+    base = {"fetched_at": now_iso(), "source": "td"}
+    if sym is None:
+        return dict(base, status="missing", reason="no_symbol_map", missing_dates=ok_dates + out, n_bars=0, credits=0), [], 0
+    rows, got, credits, errored = [], set(), 0, False
+    for a, b in plan_chunks(item["interval"], ok_dates):
+        st, vals = td.series(sym, item["interval"], a, b)
+        credits += 1 if st in ("ok", "not_found", "error") else 0
+        if st == "quota_day":
+            return None, None, credits
+        errored = errored or st == "error"
+        if st == "ok":
+            r, g = parse_td(item["interval"], vals, [x for x in ok_dates if a <= x <= b])
+            rows += r
+            got |= g
+    miss = sorted(set(ok_dates) - got) + out
+    tries = int(item.get("attempts") or 0) + 1
+    if errored and tries < MAX_ATTEMPTS:
+        # 非「查無資料」的錯誤（伺服器錯等）：留 pending 下晚重試，最多 MAX_ATTEMPTS 次；這次抓到的不寫
+        return dict(status="pending", attempts=tries, fetched_at=now_iso()), [], credits
+    if errored and not got:
+        return dict(base, status="missing", reason="error", missing_dates=miss, n_bars=0, credits=credits,
+                    attempts=tries), [], credits
+    if not got:
+        reason = "out_of_range" if not ok_dates else "not_found"
+        status = "missing"
+    elif miss:
+        reason, status = "partial", "partial"
+    else:
+        reason, status = "", "ok"
+    for r in rows:
+        r.update(asset=item.get("asset", ""), symbol=item["symbol"], interval=item["interval"], stage=item["stage"],
+                 source="td")
+    return dict(base, status=status, reason=reason, missing_dates=miss, n_bars=len(rows), credits=credits), rows, credits
+
+
+def poly_compare(pg, item, rows, today, rnd):
+    if not rows or pg is None or rnd.random() >= POLY_SAMPLE:
+        return []
+    sym = fetch_symbol(item)
+    if not sym or "." in sym or "/" in sym:
+        return []
+    cut = (today - dt.timedelta(days=POLY_DAYS)).isoformat()
+    want = sorted({r["date"] for r in rows if r["date"] >= cut})
+    if not want:
+        return []
+    mult, span = (1, "day") if item["interval"] == "1day" else (5, "minute")
+    j = pg.aggs_raw(sym, mult, span, want[0], want[-1])
+    if not j:
+        return []
+    pm = parse_pg(item["interval"], j.get("results"), want)
+    return compare_rows(item, [r for r in rows if r["date"] in set(want)], pm, today.isoformat())
+
+
+def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
+    rnd = rnd or random.Random()
+    now_fn = now_fn or (lambda: dt.datetime.now(ET))
+    t0 = time.monotonic()
+    budget = Budget(td, log=log)
+    stamp = now_fn().strftime("%Y%m%d_%H%M")
+    cmp_rows, summary = [], {"jobs": 0, "items": 0, "credits": 0, "ok": 0, "partial": 0, "missing": 0, "stopped": ""}
+    jobs = sorted(mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}),
+                  key=lambda j: (j.get("priority", 5), str(j.get("created_at"))))
+    for job in jobs:
+        if summary["stopped"]:
+            break
+        if validate_job(job):
+            log("[補抓站] ⚠️ 一張需求格式錯，跳過")
+            continue
+        jstat = {"items": 0, "credits": 0, "ok": 0, "partial": 0, "missing": 0}
+        while True:
+            i, act = active_stage(job)
+            if act == "wait":
+                break
+            if act == "done":
+                if job.get("status") != "done" and not dry_run:
+                    mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"status": "done", "updated_at": now_iso()}})
+                    ticket_progress(mongo, job, "補抓站：全部段已完成，等數據中心正式回覆。")
+                job["status"] = "done"
+                break
+            stage = job["stages"][i]
+            if act == "advance":
+                stage["status"] = "done"
+                if not dry_run:
+                    mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"stages.%d.status" % i: "done", "updated_at": now_iso()}})
+                continue
+            if stage.get("status") != "running":
+                stage["status"] = "running"
+                if not dry_run:
+                    mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"stages.%d.status" % i: "running",
+                                                                              "status": "running", "updated_at": now_iso()}})
+            sink = Sink(hf, mongo, job, stage["name"], stamp, dry_run, log)
+            pend = list(mongo.find(DB, ITEMS, {"job": job["_id"], "stage": stage["name"], "status": "pending"},
+                                   sort=[("symbol", 1), ("interval", 1)]))
+            names = [s["name"] for s in job["stages"]]
+            done_all = True
+            for it in pend:
+                if budget_s and time.monotonic() - t0 > budget_s:
+                    summary["stopped"] = "time"
+                elif not budget.ok():
+                    summary["stopped"] = "td_cap"
+                if summary["stopped"]:
+                    done_all = False
+                    break
+                if validate_item(it, names):
+                    st, rows, c = dict(status="missing", reason="bad_item", n_bars=0, credits=0, fetched_at=now_iso()), [], 0
+                else:
+                    st, rows, c = fetch_item(td, it, log)
+                budget.spent(c)
+                if st is None:
+                    summary["stopped"] = "td_quota_day"
+                    done_all = False
+                    break
+                if st["status"] == "pending":
+                    done_all = False          # 有項目要隔晚重試：這段還不能結束
+                sink.rows += rows
+                sink.updates.append((it["_id"], st))
+                jstat["items"] += 1
+                jstat["credits"] += c
+                if st["status"] in jstat:
+                    jstat[st["status"]] += 1
+                cmp_rows += poly_compare(pg, it, rows, now_fn().date(), rnd)
+                if len(sink.updates) >= FLUSH_ITEMS:
+                    sink.flush()
+            sink.flush()
+            if not done_all or summary["stopped"]:
+                break
+            stage["status"] = "wait_ack" if stage.get("gate") else "done"
+            if not dry_run:
+                sets = {"stages.%d.status" % i: stage["status"], "updated_at": now_iso()}
+                if stage["status"] == "wait_ack":
+                    sets["status"] = "wait_ack"
+                mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": sets})
+                if stage["status"] == "wait_ack":
+                    ticket_progress(mongo, job, "補抓站：「%s」段已跑完，請確認後把 stages.%d.ack 設為 true，下一晚進下一段。" % (stage["name"], i))
+            if stage["status"] == "wait_ack":
+                break
+        if jstat["items"]:
+            summary["jobs"] += 1
+            for k in ("items", "credits", "ok", "partial", "missing"):
+                summary[k] += jstat[k]
+            left = sum(1 for _ in mongo.find(DB, ITEMS, {"job": job["_id"], "status": "pending"}, {"_id": 1}))
+            if not dry_run:
+                mongo.update_one(DB, JOBS, {"_id": job["_id"]},
+                                 {"$set": {"progress.last_run": dict(jstat, at=now_iso(), left=left)},
+                                  "$inc": {"progress.total_items": jstat["items"], "progress.total_credits": jstat["credits"]}})
+                ticket_progress(mongo, job, "補抓站本晚：處理 %d 筆（ok %d／partial %d／missing %d），用 %d credits；還剩 %d 筆，約 %d 晚。" % (
+                    jstat["items"], jstat["ok"], jstat["partial"], jstat["missing"], jstat["credits"], left,
+                    -(-left // TD_NIGHT) if left else 0))
+    if cmp_rows:
+        write_poly(hf, cmp_rows, now_fn().date().isoformat(), log)
+    return summary
+
+
+def write_poly(hf, rows, day, log):
+    path = "%s/rows/%s.csv" % (POLY_PREFIX, day)
+    old = hf.read(path)
+    allrows = []
+    if old:
+        import csv
+        allrows = list(csv.DictReader(io.StringIO(old)))
+    allrows += rows
+    hf.add(path, to_csv(allrows, CMP_COLS))
+    every = []
+    import csv
+    for p in sorted(f for f in hf.list_files() if f.startswith(POLY_PREFIX + "/rows/") and f != path):
+        txt = hf.read(p)
+        if txt:
+            every += list(csv.DictReader(io.StringIO(txt)))
+    every += allrows
+    hf.add(POLY_PREFIX + "/summary.json", json.dumps({"updated_at": now_iso(), "groups": summarize(every)},
+                                                      ensure_ascii=False, indent=1))
+    hf.flush("repair_dry_run", "poly_vs_td %s %d 筆" % (day, len(rows)))
+    log("[補抓站] Polygon 伴隨比對：本晚 %d 筆，累計 %d 筆" % (len(rows), len(every)))
+
+
+# ══ 指令 ══════════════════════════════════════════════════════════
+
+def cmd_run(a):
+    from courier import keys
+    from courier import mongo
+    from courier.dataset import RawHF, update_data_map
+    from courier.polygon import RawPolygon, has_key as pg_has_key
+    from courier.twelvedata import RepairTD
+    mongo.configure(strict=True, serverSelectionTimeoutMS=20000)
+    if not a.dry_run:
+        mongo.create_index(DB, ITEMS, [("job", 1), ("stage", 1), ("status", 1)])
+    cap_mb = mongo_mb(mongo)
+    log = print
+    log("[補抓站] Mongo 約 %.0f MB" % cap_mb)
+    n = do_precheck(mongo, log, a.dry_run, cap_mb)
+    td = RepairTD(log)
+    if a.dry_run or not td.ready():
+        if not td.ready():
+            log("[補抓站] ⚠️ 沒有 TWELVE_KEY，只做預審")
+        q = sum(1 for _ in mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}, {"_id": 1}))
+        log("[補抓站] 試跑結束：預審 %d 張；排隊中 %d 張（試跑不抓）" % (n, q))
+        mongo.close_all()
+        return 0
+    repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
+    hf = RawHF(write=True, repo=repo, written_by="BC repair_fetch")
+    pg = RawPolygon(log) if pg_has_key() else None
+    s = run_jobs(mongo, td, pg, hf, log, False, a.budget_min * 60)
+    if s["items"]:
+        update_data_map(repo, "repair", MAP_DESCRIPTOR, WRITTEN_BY,
+                        note="%d 張需求、%d 筆、%d credits" % (s["jobs"], s["items"], s["credits"]))
+    mongo.close_all()
+    log("[補抓站] 完成：%d 張需求、%d 筆（ok %d／partial %d／missing %d）、%d credits%s" % (
+        s["jobs"], s["items"], s["ok"], s["partial"], s["missing"], s["credits"],
+        ("｜停止原因 " + s["stopped"]) if s["stopped"] else ""))
+    return 0
+
+
+def cmd_status(a):
+    from courier import mongo
+    mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+    q = {"_id": a.job} if a.job else {}
+    for j in mongo.find(DB, JOBS, q):
+        cnt = {}
+        for it in mongo.find(DB, ITEMS, {"job": j["_id"]}, {"status": 1}):
+            cnt[it.get("status")] = cnt.get(it.get("status"), 0) + 1
+        print("%s｜%s｜段 %s｜%s｜預審 %s" % (j["_id"], j.get("status"),
+              "、".join("%s:%s%s" % (s.get("name"), s.get("status") or "pending", "✓" if s.get("ack") else "")
+                       for s in j.get("stages") or []), cnt,
+              json.dumps({k: (j.get("estimate") or {}).get(k) for k in ("items", "credits", "nights", "errors")},
+                         ensure_ascii=False)))
+    mongo.close_all()
+    return 0
+
+
+def cmd_queue(a):
+    """Jun 確認後由數據中心窗口執行：draft → queued（要有預審、沒有格式錯）。"""
+    from courier import mongo
+    mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+    j = mongo.find_one(DB, JOBS, {"_id": a.job})
+    est = (j or {}).get("estimate") or {}
+    if not j or j.get("status") != "draft":
+        sys.exit("找不到 draft 狀態的需求")
+    if not est or est.get("errors") or est.get("bad_items"):
+        sys.exit("還沒預審或有格式錯，不能排隊")
+    r = mongo.update_one(DB, JOBS, {"_id": a.job, "status": "draft"},
+                         {"$set": {"status": "queued", "queued_at": now_iso(), "queued_by": "datacenter"}})
+    print("已排隊" if r.modified_count == 1 else "沒有改到（狀態已變）")
+    mongo.close_all()
+    return 0
+
+
+def cmd_close(a):
+    """提出方回覆收妥後：刪該需求的 FetchItems、FetchJobs（工單照工單規則處理；dataset 結果保留）。"""
+    from courier import mongo
+    mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+    if not a.job:
+        sys.exit("要給需求 _id")
+    n = mongo.delete_many(DB, ITEMS, {"job": a.job}).deleted_count
+    m = mongo.delete_one(DB, JOBS, {"_id": a.job}).deleted_count
+    print("已刪 FetchItems %d 筆、FetchJobs %d 筆" % (n, m))
+    mongo.close_all()
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sp = ap.add_subparsers(dest="cmd")
+    r = sp.add_parser("run")
+    r.add_argument("--dry-run", action="store_true")
+    r.add_argument("--budget-min", type=int, default=300)
+    s = sp.add_parser("status")
+    s.add_argument("job", nargs="?", default="")
+    q = sp.add_parser("queue")
+    q.add_argument("job")
+    c = sp.add_parser("close")
+    c.add_argument("job")
+    a = ap.parse_args()
+    fn = {"run": cmd_run, "status": cmd_status, "queue": cmd_queue, "close": cmd_close}.get(a.cmd)
+    if not fn:
+        ap.print_help()
+        return 2
+    return fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

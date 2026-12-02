@@ -127,6 +127,8 @@ def new_ticket(type_, key, subject, summary, at, evidence=None, detail=None, to=
 def classify(ticket, facts):
     """預審判定 → (verdict, suggest, reason, auto_reply)。
     verdict：auto_replied（auto_reply 為 (kind, body, note)）｜needs_human。只有證據明確的 source_gap 才自動回。"""
+    if ticket.get("type") == "fetch_request":   # 2026-12-02 補抓站：預審由 repair_fetch.py 寫在 FetchJobs.estimate
+        return "needs_human", "fetch_request", "交給補抓站：預審見 FetchJobs.estimate，Jun 確認後窗口設 queued", None
     sym = ((ticket.get("subject") or {}).get("symbol") or "").upper()
     last = ((ticket.get("evidence") or {}).get("last_data_day") or "")[:10]
     ov, ina = facts.get("overview"), facts.get("inactive") or []

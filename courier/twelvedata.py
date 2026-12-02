@@ -83,3 +83,64 @@ class RawTD:
             _log(f"  ⚠️ [TD] {ticker} {j.get('code')} {msg}")
             return None
         return None
+
+
+# ══ repair_fetch（補抓站，2026-12-02）用 ══════════════════════════════
+
+USAGE_URL = "https://api.twelvedata.com/api_usage"
+
+
+class RepairTD:
+    """補抓站的 TD：任意級別、起訖日、不復權、美東時區。金鑰只在門內讀 TWELVE_KEY（第二把不用，Jun 12-02）。
+    series() 回 (狀態, values)：ok／not_found／quota_day／error；例外只記類型，不帶網址（DANGER_ZONES 三十）。"""
+    PAUSE = 8.5         # TD basic 8 credits/分鐘
+
+    def __init__(self, log, sleep=time.sleep, get=None):
+        self.key, self.last, self.calls = os.environ.get("TWELVE_KEY", ""), 0.0, 0
+        self._log, self._sleep, self._get = log, sleep, get or requests.get
+
+    def ready(self):
+        return bool(self.key)
+
+    def usage(self):
+        """當前額度日（UTC 午夜重置）已用 credits；查不到回 None。"""
+        try:
+            j = self._get(USAGE_URL, headers={**UA, "Authorization": "apikey " + self.key}, timeout=30).json()
+            return int(j["current_usage"])
+        except Exception as e:
+            self._log("  ⚠️ [TD] 查用量失敗 %s" % type(e).__name__)
+            return None
+
+    def series(self, symbol, interval, start, end):
+        params = {"symbol": symbol, "interval": interval, "adjust": "none", "outputsize": "5000",
+                  "timezone": "America/New_York", "order": "ASC"}
+        if interval == "1day":
+            params.update(start_date=start, end_date=end + " 23:59:59")
+        else:
+            params.update(start_date=start + " 09:30:00", end_date=end + " 16:00:00")
+        for attempt in range(4):
+            wait = self.PAUSE - (time.time() - self.last)
+            if wait > 0:
+                self._sleep(wait)
+            self.last = time.time()
+            try:
+                j = self._get(TD_URL, params=params, headers={**UA, "Authorization": "apikey " + self.key},
+                              timeout=60).json()
+            except Exception as e:
+                self._log("  ⚠️ [TD] 連線異常 %s" % type(e).__name__)
+                self._sleep(10)
+                continue
+            self.calls += 1
+            if j.get("status") == "ok":
+                return "ok", j.get("values") or []
+            code, msg = j.get("code"), str(j.get("message", "")).lower()
+            if code == 429 and "day" in msg:
+                return "quota_day", None
+            if code == 429:
+                self._sleep(65)
+                continue
+            if code in (400, 404) and ("no data" in msg or "not found" in msg or "invalid" in msg):
+                return "not_found", None
+            self._log("  ⚠️ [TD] 回應碼 %s" % code)
+            return "error", None
+        return "error", None
