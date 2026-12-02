@@ -312,9 +312,9 @@ M2.put("FetchJobs", {"_id": "J2", "status": "queued", "stages": [{"name": "s"}],
 for k in range(5):
     M2.put("FetchItems", {"_id": "J2|s|1day|S%d" % k, "job": "J2", "stage": "s", "interval": "1day", "symbol": "S%d" % k,
                           "dates": ["2025-03-03"], "status": "pending"})
-TD2 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, usage=598)
+TD2 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, usage=RF.TD_CAP - 2)
 s = RF.run_jobs(M2, TD2, None, FakeHF(), log.append, False, 0)
-check("用量到 600 停、留 pending 隔晚續", s["stopped"] == "td_cap" and TD2.calls == 2 and
+check("用量到上限停、留 pending 隔晚續", s["stopped"] == "td_cap" and TD2.calls == 2 and
       sum(1 for _ in M2.find("CommData", "FetchItems", {"status": "pending"})) == 3, (s, TD2.calls))
 TD3 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, quota_after=1)
 s = RF.run_jobs(M2, TD3, None, FakeHF(), log.append, False, 0)

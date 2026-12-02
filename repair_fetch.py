@@ -10,7 +10,7 @@ repair_fetch.py — 補抓站：常備的外部源補抓機制（2026-12-02，Ju
   1. 預審：status=draft 的需求，核格式、算規模（支數、筆數、預估 credits／晚數、超出深度、無代號對應）→ FetchJobs.estimate，
      並在工單追加一則 progress。沒有 Jun 確認（窗口設 queued）不開抓。
   2. 執行：queued／running 的需求按 priority、created_at 跑當前段；同支同級別同段一次請求蓋住所有日期
-     （5 分每 84 個日曆天一段）。TWELVE_KEY 當天用量（/api_usage）到 TD_CAP 就停，隔晚續跑。
+     （5 分每 84 個日曆天一段）。TWELVE_KEY 當天用量（/api_usage）到 TD_CAP（760）就停，隔晚續跑。
   3. 關卡：gate 段跑完 → wait_ack；本地端寫 stages[i].ack=true 後下一晚進下一段。
   4. 寫出順序：先把數據 commit 到 dataset，**之後**才更新 FetchItems 狀態（中途斷掉頂多重抓，不會有「狀態 ok 但沒數據」）。
   5. Polygon 伴隨比對（Jun 12-02）：TD 抓到的近兩年項目隨機抽 POLY_SAMPLE，同範圍抓 Polygon 比開高低收量，
@@ -32,8 +32,9 @@ ET = ZoneInfo("America/New_York")
 DB, JOBS, ITEMS, TICKETS = "CommData", "FetchJobs", "FetchItems", "Tickets"
 INTERVALS = ("1day", "5min")
 SOURCES = ("td",)
-TD_CAP = 600                 # 每個額度日 TWELVE_KEY current_usage 上限（Jun 12-02）
-TD_NIGHT = 550               # 估晚數用（實際上限 600，留一點給重試）
+TD_CAP = 760                 # 每個額度日 TWELVE_KEY current_usage 上限。12-02 原 600；同日 Jun「照範圍改」DC 盤後改第二把優先、
+                             # 第一把整把留給補抓站 → 760（留約 40 給 BC 定稿閘門 8×輪詢、raw_writer）
+TD_NIGHT = 700               # 估晚數用（實際上限 760，扣閘門與重試）
 USAGE_EVERY = 20             # 每幾次請求重查一次 /api_usage
 TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）
 SPAN_DAYS = {"1day": 6000, "5min": 84}   # 一次請求的日曆天上限（5000 根以內）
