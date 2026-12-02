@@ -32,10 +32,11 @@ ET = ZoneInfo("America/New_York")
 DB, JOBS, ITEMS, TICKETS = "CommData", "FetchJobs", "FetchItems", "Tickets"
 INTERVALS = ("1day", "5min")
 SOURCES = ("td",)
-TD_CAP = 760                 # 每個額度日 TWELVE_KEY current_usage 上限。12-02 原 600；同日 Jun「照範圍改」DC 盤後改第二把優先、
+TD_CAP = 760                 # 每個額度日 TWELVE_KEY 當日用量（daily_usage；12-02 修，原誤讀 current_usage）上限。12-02 原 600；同日 Jun「照範圍改」DC 盤後改第二把優先、
                              # 第一把整把留給補抓站 → 760（留約 40 給 BC 定稿閘門 8×輪詢、raw_writer）
 TD_NIGHT = 700               # 估晚數用（實際上限 760，扣閘門與重試）
-USAGE_EVERY = 20             # 每幾次請求重查一次 /api_usage
+USAGE_EVERY = 50             # 每幾次請求重查一次 /api_usage（查一次本身也計 1 個當日額度；12-02 由 20 改 50）
+USAGE_RETRY_S = 65           # 查用量失敗：等這麼久再查一次；仍查不到 → 當晚 TD 線停（保守，不再當成 0）
 TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）
 SPAN_DAYS = {"1day": 6000, "5min": 84}   # 一次請求的日曆天上限（5000 根以內）
 MONGO_CAP_MB = 400
@@ -286,18 +287,26 @@ CMP_COLS = ["run_date", "asset", "symbol", "interval", "date", "timestamp", "d_o
 # ══ 執行 ══════════════════════════════════════════════════════════
 
 class Budget:
-    """TWELVE_KEY 當天用量守門：每 USAGE_EVERY 次請求重查 /api_usage；查不到就用自己的計數保守估。"""
+    """TWELVE_KEY 當天用量守門：每 USAGE_EVERY 次請求重查 /api_usage（讀 daily_usage）。
+    12-02 修：查不到 → 等 USAGE_RETRY_S 再查一次；開跑時仍查不到 → unknown，當晚停（原本當成 0 繼續跑，守門失效）；
+    中途查不到 → 沿用上次結果＋自己的計數。查一次本身也計 1。"""
 
-    def __init__(self, td, cap=TD_CAP, log=print):
-        self.td, self.cap, self.log = td, cap, log
-        self.base, self.since = None, 0
+    def __init__(self, td, cap=TD_CAP, log=print, sleep=time.sleep):
+        self.td, self.cap, self.log, self._sleep = td, cap, log, sleep
+        self.base, self.since, self.unknown = None, 0, False
 
     def refresh(self):
         u = self.td.usage()
+        if u is None:
+            self._sleep(USAGE_RETRY_S)
+            u = self.td.usage()
         if u is not None:
-            self.base, self.since = u, 0
+            self.base, self.since, self.unknown = u + 1, 0, False   # +1：這次查詢本身
         elif self.base is None:
-            self.base = 0
+            self.base, self.unknown = self.cap, True
+            self.log("[補抓站] ⚠️ 查不到 TD 當日用量，今晚 TD 線停")
+        else:
+            self.since += 2      # 兩次失敗的查詢也可能計次
 
     def ok(self):
         if self.base is None or self.since >= USAGE_EVERY:
@@ -478,7 +487,7 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
     rnd = rnd or random.Random()
     now_fn = now_fn or (lambda: dt.datetime.now(ET))
     t0 = time.monotonic()
-    budget = Budget(td, log=log)
+    budget = Budget(td, log=log, sleep=getattr(td, "_sleep", time.sleep))
     stamp = now_fn().strftime("%Y%m%d_%H%M")
     cmp_rows, summary = [], {"jobs": 0, "items": 0, "credits": 0, "ok": 0, "partial": 0, "missing": 0, "stopped": ""}
     jobs = sorted(mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}),
@@ -520,7 +529,7 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                 if budget_s and time.monotonic() - t0 > budget_s:
                     summary["stopped"] = "time"
                 elif not budget.ok():
-                    summary["stopped"] = "td_cap"
+                    summary["stopped"] = "td_usage_unknown" if budget.unknown else "td_cap"
                 if summary["stopped"]:
                     done_all = False
                     break

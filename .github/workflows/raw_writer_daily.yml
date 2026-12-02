@@ -48,6 +48,7 @@ jobs:
           HF_TOKEN:         ${{ secrets.HF_TOKEN }}
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
           TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
+          TWELVE_KEY_2:     ${{ secrets.TWELVE_KEY_2 }}   # 12-02 日常先用這把，用完才換 TWELVE_KEY
           POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
           RAW_SEED_CAP:     "120"
           PYTHONUNBUFFERED: "1"

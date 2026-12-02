@@ -42,6 +42,7 @@ jobs:
         env:
           MONGO_URI:        ${{ secrets.MONGO_URI }}
           TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
+          TWELVE_KEY_2:     ${{ secrets.TWELVE_KEY_2 }}   # 12-02 日常先用這把，用完才換 TWELVE_KEY
           WEBHOOK_SECRET:   ${{ secrets.WEBHOOK_SECRET }}
           GATE_DRY_RUN:     ${{ github.event.inputs.dry_run || '0' }}
           PYTHONUNBUFFERED: "1"

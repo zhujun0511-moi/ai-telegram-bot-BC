@@ -21,7 +21,7 @@ w_raw 標籤＝該週週五、m_raw 標籤＝每月 1 日（比照 dataset 既�
 用法：python raw_writer.py [--write] [--tickers A,B] [--limit N] [--out-dir DIR]
   無 --write＝試跑：照常抓取計算，檔案寫到 --out-dir、不上傳 HF、不改地圖、不寫 Mongo 狀態。
 
-env：MONGO_URI、HF_TOKEN、HF_REPO_ID、TWELVE_KEY、POLYGON_KEY、RAW_SEED_CAP（預設 120）
+env：MONGO_URI、HF_TOKEN、HF_REPO_ID、TWELVE_KEY_2（12-02 日常先用，用完換 TWELVE_KEY）、TWELVE_KEY、POLYGON_KEY、RAW_SEED_CAP（預設 120）
 Python 3.9 相容。設計見 handoff_subsystem_dataset_map.md 2026-10-02 節。
 """
 import argparse

@@ -15,7 +15,7 @@ td_ready_gate.py — TD 當日日線「定稿閘門」：確認資料定稿才�
   5. 每晚觀測寫 System_State{id:td_ready_gate}（首見/定稿/觸發/續打/完成時間），供健康報告
 保底二：cron-job.org 改 23:00/23:30/00:00 各打一次（GitHub 失靈時才真正起作用；DC 冪等）。
 
-env：MONGO_URI、TWELVE_KEY、WEBHOOK_SECRET、DC_URL（預設 DC HF Space 根網址）、GATE_DRY_RUN=1＝只觀測不觸發
+env：MONGO_URI、TWELVE_KEY_2（12-02 日常先用，用完換 TWELVE_KEY）、TWELVE_KEY、WEBHOOK_SECRET、DC_URL（預設 DC HF Space 根網址）、GATE_DRY_RUN=1＝只觀測不觸發
 Python 3.9 相容。
 """
 import datetime as dt

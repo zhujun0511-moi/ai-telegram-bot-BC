@@ -228,8 +228,13 @@ b = RF.Budget(U([598]), cap=600)
 check("額度 598 可再抓", b.ok())
 b.spent(2)
 check("自算到 600 停", not b.ok())
-b = RF.Budget(U([None]), cap=600)
-check("查不到用量時用自己的計數", b.ok() and b.base == 0)
+b = RF.Budget(U([None, None]), cap=600, sleep=lambda s: None, log=lambda m: None)
+check("開跑查不到用量（重查也失敗）→ 保守停", (not b.ok()) and b.unknown)
+b = RF.Budget(U([None, 100]), cap=600, sleep=lambda s: None)
+check("第一次查不到、重查查到 → 照常", b.ok() and b.base == 101 and not b.unknown)
+b = RF.Budget(U([500, None, None]), cap=600, sleep=lambda s: None)
+b.ok(); b.spent(RF.USAGE_EVERY)
+check("中途查不到 → 沿用上次＋自己計數", b.ok() and b.base == 501 and b.since == RF.USAGE_EVERY + 2)
 
 # ── 門內 RepairTD：錯誤分類、例外不帶網址 ──
 logs = []
@@ -259,6 +264,54 @@ def boom(*a, **k):
 td = TDM.RepairTD(logs.append, sleep=lambda s: None, get=boom)
 td.series("X", "1day", "2025-01-02", "2025-01-03")
 check("例外訊息不印網址與鑰匙", logs and not any("SECRET" in m or "http" in m for m in logs), logs)
+
+# ── 12-02 查用量讀 daily_usage（current_usage 是本分鐘）──
+td = TDM.RepairTD(logs.append, sleep=lambda s: None,
+                  get=lambda *a, **k: Resp({"current_usage": 1, "plan_limit": 8, "daily_usage": 412, "plan_daily_limit": 800}))
+check("查用量讀當日 daily_usage", td.usage() == 412)
+td = TDM.RepairTD(logs.append, sleep=lambda s: None, get=lambda *a, **k: Resp({"code": 429, "message": "run out for the day"}))
+check("查用量回錯誤格式 → None", td.usage() is None)
+
+# ── 12-02 日常鑰匙：先 TWELVE_KEY_2，用完自動換 TWELVE_KEY；補抓站只用 TWELVE_KEY ──
+_env = {k: os.environ.get(k) for k in ("TWELVE_KEY", "TWELVE_KEY_2")}
+os.environ["TWELVE_KEY"], os.environ["TWELVE_KEY_2"] = "REPAIRKEY", "DAILYKEY"
+check("日常鑰匙順序", TDM.daily_keys() == ["DAILYKEY", "REPAIRKEY"])
+check("補抓站只用 TWELVE_KEY", TDM.RepairTD(logs.append).key == "REPAIRKEY")
+used = []
+
+
+def gget(url, params=None, headers=None, timeout=None):
+    k = headers["Authorization"].split()[-1]
+    used.append(k)
+    if k == "DAILYKEY":
+        return Resp({"code": 429, "status": "error", "message": "You have run out of API credits for the day."})
+    return Resp({"AAPL": {"values": [{"datetime": "2026-12-01", "close": "1", "volume": "2"}]}, "MSFT": {"values": []}})
+
+
+snap = TDM.gate_snapshot(["AAPL", "MSFT"], logs.append, get=gget)
+check("閘門：日常那把用完 → 自動換另一把", used == ["DAILYKEY", "REPAIRKEY"] and snap and "AAPL" in snap, (used, snap))
+used.clear()
+rt = TDM.RawTD(logs.append, sleep=lambda s: None,
+               get=lambda url, params=None, headers=None, timeout=None: gget(url, params, headers, timeout) if False else
+               (used.append(headers["Authorization"].split()[-1]) or
+                (Resp({"code": 429, "message": "run out of API credits for the day"}) if headers["Authorization"].endswith("DAILYKEY")
+                 else Resp({"status": "ok", "values": [{"datetime": "2026-12-01"}]}))))
+v1 = rt.daily_none("AAPL")
+v2 = rt.daily_none("MSFT")
+check("raw_writer：換把後續用新那把、不再回頭", v1 and v2 and used == ["DAILYKEY", "REPAIRKEY", "REPAIRKEY"], used)
+used.clear()
+rt = TDM.RawTD(logs.append, sleep=lambda s: None,
+               get=lambda url, params=None, headers=None, timeout=None: (used.append(1) or
+                   Resp({"code": 429, "message": "run out of API credits for the day"})))
+check("raw_writer：兩把都用完 → 停", rt.daily_none("AAPL") is None and rt.day_exhausted and len(used) == 2)
+os.environ.pop("TWELVE_KEY_2")
+check("沒設 TWELVE_KEY_2 → 日常退回只用 TWELVE_KEY", TDM.daily_keys() == ["REPAIRKEY"])
+check("日誌不印鑰匙", not any("DAILYKEY" in m or "REPAIRKEY" in m for m in logs))
+for k, v in _env.items():
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
 
 # ── 整體流程 ──
 M = FakeMongo()
@@ -325,7 +378,7 @@ M2.put("FetchJobs", {"_id": "J2", "status": "queued", "stages": [{"name": "s"}],
 for k in range(5):
     M2.put("FetchItems", {"_id": "J2|s|1day|S%d" % k, "job": "J2", "stage": "s", "interval": "1day", "symbol": "S%d" % k,
                           "dates": ["2025-03-03"], "status": "pending"})
-TD2 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, usage=RF.TD_CAP - 2)
+TD2 = FakeTD({"S%d" % k: ["2025-03-03"] for k in range(5)}, usage=RF.TD_CAP - 3)   # 12-02：查用量本身計 1 → 剩 2 次
 s = RF.run_jobs(M2, TD2, None, FakeHF(), log.append, False, 0)
 check("用量到上限停、留 pending 隔晚續", s["stopped"] == "td_cap" and TD2.calls == 2 and
       sum(1 for _ in M2.find("CommData", "FetchItems", {"status": "pending"})) == 3, (s, TD2.calls))
