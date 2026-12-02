@@ -138,8 +138,9 @@ def td_values(interval, dates):
 
 
 class FakeTD:
-    def __init__(self, have, usage=0, quota_after=None, error_syms=()):
+    def __init__(self, have, usage=0, quota_after=None, error_syms=(), plan_syms=()):
         self.have, self.u, self.calls, self.quota_after, self.err = have, usage, 0, quota_after, set(error_syms)
+        self.plan = set(plan_syms)
 
     def usage(self):
         return self.u
@@ -151,6 +152,8 @@ class FakeTD:
         self.u += 1
         if sym in self.err:
             return "error", None
+        if sym in self.plan:
+            return "plan_restricted", None
         ds = [d for d in self.have.get(sym, []) if a <= d <= b]
         return ("ok", td_values(interval, ds)) if ds else ("not_found", None)
 
@@ -330,6 +333,31 @@ for n in range(3):
     RF.run_jobs(M3, FakeTD({}, error_syms={"ERR"}), None, FakeHF(), log.append, False, 0)
 d = M3.find_one("CommData", "FetchItems", {"symbol": "ERR"})
 check("錯誤重試 3 晚後記 missing／error", d["status"] == "missing" and d["reason"] == "error" and d["attempts"] == 3, d)
+
+# ── TD 方案限定：直接 missing／plan_restricted，不重試；Polygon 只探查有沒有 ──
+seq = [{"status": "error", "code": 404, "message": "This symbol is available starting with the Grow or Venture plan."}]
+td = TDM.RepairTD(logs.append, sleep=lambda s: None, get=lambda *a, **k: Resp(seq.pop(0)))
+td.key = "x"
+check("TD 404 方案限定 → plan_restricted", td.series("X", "1day", "2025-01-02", "2025-01-03") == ("plan_restricted", None))
+M4 = FakeMongo()
+M4.put("FetchJobs", {"_id": "J4", "status": "queued", "stages": [{"name": "s"}], "sources": ["td"], "created_at": "x"})
+M4.put("FetchItems", {"_id": "J4|s|1day|PLN", "job": "J4", "stage": "s", "interval": "1day", "symbol": "PLN", "asset": "stock",
+                      "dates": ["2023-01-17", "2025-03-03", "2025-03-05"], "status": "pending"})
+M4.put("FetchItems", {"_id": "J4|s|1day|PLD.A", "job": "J4", "stage": "s", "interval": "1day", "symbol": "PLD.A",
+                      "dates": ["2025-03-03"], "status": "pending"})
+PG4 = FakePG()
+HF4 = FakeHF()
+RF.run_jobs(M4, FakeTD({}, plan_syms={"PLN", "PLD.A"}), PG4, HF4, log.append, False, 0,
+            now_fn=lambda: dt.datetime(2026, 12, 2, 21, 0, tzinfo=RF.ET))
+d = M4.find_one("CommData", "FetchItems", {"symbol": "PLN"})
+pp = d.get("poly_probe") or {}
+check("方案限定直接記 missing、不重試", d["status"] == "missing" and d["reason"] == "plan_restricted" and not d.get("attempts"), d)
+check("Polygon 探查只記數量（兩年內 2 天、找到 2 天）", pp.get("status") == "ok" and pp.get("dates_in_2y") == 2 and
+      pp.get("dates_found") == 2 and pp.get("dates_wanted") == 3 and "close" not in json.dumps(pp), pp)
+d2 = M4.find_one("CommData", "FetchItems", {"symbol": "PLD.A"})
+check("帶點代號不問 Polygon（記 skipped）", d2["poly_probe"]["status"] == "skipped" and PG4.calls == 1, (d2, PG4.calls))
+check("方案限定不寫結果檔", not any(p.endswith(".parquet") for p in HF4.files))
+check("這段跑完（沒有留 pending）", M4.find_one("CommData", "FetchJobs", {"_id": "J4"})["status"] == "done")
 
 # ── 工單預審辨識 fetch_request ──
 import run_tickets as RT   # noqa: E402

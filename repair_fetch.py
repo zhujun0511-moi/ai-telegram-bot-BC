@@ -395,9 +395,13 @@ def fetch_item(td, item, log):
     rows, got, credits, errored = [], set(), 0, False
     for a, b in plan_chunks(item["interval"], ok_dates):
         st, vals = td.series(sym, item["interval"], a, b)
-        credits += 1 if st in ("ok", "not_found", "error") else 0
+        credits += 1 if st in ("ok", "not_found", "error", "plan_restricted") else 0
         if st == "quota_day":
             return None, None, credits
+        if st == "plan_restricted":
+            # 2026-12-02 Jun「改 missing」：basic 方案永久抓不到 → 直接記 missing、不重試、其餘段也不再打
+            return dict(base, status="missing", reason="plan_restricted", missing_dates=ok_dates + out, n_bars=0,
+                        credits=credits), [], credits
         errored = errored or st == "error"
         if st == "ok":
             r, g = parse_td(item["interval"], vals, [x for x in ok_dates if a <= x <= b])
@@ -422,6 +426,24 @@ def fetch_item(td, item, log):
         r.update(asset=item.get("asset", ""), symbol=item["symbol"], interval=item["interval"], stage=item["stage"],
                  source="td")
     return dict(base, status=status, reason=reason, missing_dates=miss, n_bars=len(rows), credits=credits), rows, credits
+
+
+def poly_probe(pg, item, today):
+    """2026-12-02 Jun「給 poly 抓一下，看看它那邊的回應」：TD 方案限定的項目，問 Polygon 有沒有、有幾天。
+    只記數量，不交付、不存價格（本地端要求不得用其他源頂替）。Polygon 免費版只到近兩年。"""
+    ds = sorted(set(str(x)[:10] for x in item.get("dates") or []))
+    cut = (today - dt.timedelta(days=POLY_DAYS)).isoformat()
+    recent = [x for x in ds if x >= cut]
+    out = {"dates_wanted": len(ds), "dates_in_2y": len(recent), "dates_found": 0, "at": now_iso()}
+    sym = fetch_symbol(item)
+    if pg is None or not recent or not sym or "." in sym or "/" in sym:
+        return dict(out, status="skipped")
+    mult, span = (1, "day") if item["interval"] == "1day" else (5, "minute")
+    j = pg.aggs_raw(sym, mult, span, recent[0], recent[-1])
+    if j is None:
+        return dict(out, status="error")
+    got = {k[0] for k in parse_pg(item["interval"], j.get("results"), recent)}
+    return dict(out, status="ok" if got else "empty", dates_found=len(got))
 
 
 def poly_compare(pg, item, rows, today, rnd):
@@ -496,6 +518,8 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                     st, rows, c = dict(status="missing", reason="bad_item", n_bars=0, credits=0, fetched_at=now_iso()), [], 0
                 else:
                     st, rows, c = fetch_item(td, it, log)
+                    if st is not None and st.get("reason") == "plan_restricted":
+                        st["poly_probe"] = poly_probe(pg, it, now_fn().date())
                 budget.spent(c)
                 if st is None:
                     summary["stopped"] = "td_quota_day"

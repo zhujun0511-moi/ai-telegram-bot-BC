@@ -92,7 +92,7 @@ USAGE_URL = "https://api.twelvedata.com/api_usage"
 
 class RepairTD:
     """補抓站的 TD：任意級別、起訖日、不復權、美東時區。金鑰只在門內讀 TWELVE_KEY（第二把不用，Jun 12-02）。
-    series() 回 (狀態, values)：ok／not_found／quota_day／error；例外只記類型，不帶網址（DANGER_ZONES 三十）。"""
+    series() 回 (狀態, values)：ok／not_found／plan_restricted／quota_day／error；例外只記類型，不帶網址（DANGER_ZONES 三十）。"""
     PAUSE = 8.5         # TD basic 8 credits/分鐘
 
     def __init__(self, log, sleep=time.sleep, get=None):
@@ -139,6 +139,9 @@ class RepairTD:
             if code == 429:
                 self._sleep(65)
                 continue
+            if code == 404 and "plan" in msg:
+                # 2026-12-02：「This symbol is available starting with the Grow or Venture plan」＝basic 方案永久抓不到
+                return "plan_restricted", None
             if code in (400, 404) and ("no data" in msg or "not found" in msg or "invalid" in msg):
                 return "not_found", None
             self._log("  ⚠️ [TD] 回應碼 %s" % code)
