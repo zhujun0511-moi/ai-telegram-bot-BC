@@ -177,3 +177,24 @@ class RepairTD:
             self._log("  ⚠️ [TD] 回應碼 %s" % code)
             return "error", None
         return "error", None
+
+
+# ══ 臨時：兩把 TD 鑰匙是否重複（2026-12-02 Jun「測試兩把是否重複，用完立刻刪除」）══════
+
+def key_check(get=None):
+    """只回「是否相同」與各把的當日用量／方案；不回、不記任何鑰匙內容。每把查一次 /api_usage（各計 1）。"""
+    import hmac
+    get = get or requests.get
+    k1, k2 = os.environ.get("TWELVE_KEY", "").strip(), os.environ.get("TWELVE_KEY_2", "").strip()
+    out = {"has_1": bool(k1), "has_2": bool(k2), "same": bool(k1 and k2 and hmac.compare_digest(k1, k2))}
+    for name, k in (("TWELVE_KEY", k1), ("TWELVE_KEY_2", k2)):
+        if not k:
+            continue
+        j = None
+        try:
+            j = get(USAGE_URL, headers={**UA, "Authorization": "apikey " + k}, timeout=30).json()
+            out[name] = {"daily_usage": j.get("daily_usage"), "plan_daily_limit": j.get("plan_daily_limit"),
+                         "plan_category": j.get("plan_category"), "code": j.get("code")}
+        except Exception as e:
+            out[name] = {"error": type(e).__name__}
+    return out
