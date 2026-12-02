@@ -1,0 +1,26 @@
+name: TD Key Check (臨時：兩把是否重複)
+
+# 2026-12-02 臨時（Jun「測試兩把是否重複，用完立刻刪除」）：只印相同／不同與各把當日用量，不印鑰匙。各計 1 個額度。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python tests/test_td_key_check.py
+      - name: Check
+        env:
+          TWELVE_KEY:   ${{ secrets.TWELVE_KEY }}
+          TWELVE_KEY_2: ${{ secrets.TWELVE_KEY_2 }}
+        run: python tools/td_key_check.py
