@@ -7,6 +7,8 @@ name: Repair Fetch (補抓站)
 # 不另設 cron：免得和 raw_writer 同時用 TWELVE_KEY 撞每分鐘額度。可手動觸發。
 # 登記：MongoDB_Standard_v3「2026-12-02 新增登記」。公開 repo：日誌只印數量，不印代號、不印價格。
 
+# 2026-12-03 Jun 新時間表：由 cron-job.org 每天 UTC 15:00 dispatch（不用 GitHub 排程、夜間鏈不再觸發）；
+# 兩把剩餘額度用光，UTC 23:30 後不開始、不續抓。
 on:
   workflow_dispatch:
     inputs:
@@ -52,6 +54,7 @@ jobs:
           HF_TOKEN:         ${{ secrets.HF_TOKEN }}
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
           TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
+          TWELVE_KEY_2:     ${{ secrets.TWELVE_KEY_2 }}   # 2026-12-03 新時間表：最近交易日 DC 盤後已完成才用（程式判斷）
           POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
           GITHUB_TOKEN:     ${{ github.token }}
           PYTHONUNBUFFERED: "1"

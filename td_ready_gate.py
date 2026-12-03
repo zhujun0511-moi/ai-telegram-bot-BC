@@ -16,6 +16,7 @@ td_ready_gate.py — TD 當日日線「定稿閘門」：確認資料定稿才�
   6. 2026-12-02：第二輪啟動時前一輪已觸發而 DC 未完成 → 沿用紀錄、直接盯梢（resumed_at／takeovers）；
      觸發後再睡一輪會超過本輪時限 → finished="handover" 主動收工（不睡進 GitHub 超時被砍）
 保底二：cron-job.org 改 23:00/23:30/00:00 各打一次（GitHub 失靈時才真正起作用；DC 冪等）。
+  ⚠️ 2026-12-03 Jun 確認保底二已不存在；觸發改為 cron-job.org UTC 00:05／00:35 週二～六（第二次＝接手備援，見 6.）。
 
 env：MONGO_URI、TWELVE_KEY_2（12-02 日常先用，用完換 TWELVE_KEY）、TWELVE_KEY、WEBHOOK_SECRET、DC_URL（預設 DC HF Space 根網址）、GATE_DRY_RUN=1＝只觀測不觸發
 Python 3.9 相容。
@@ -45,7 +46,7 @@ WATCH_MIN   = 30
 START_AT_ET = (17, 15)
 FORCE_AT_ET = (22, 30)
 LATE_START_ET = (19, 0)      # 2026-10-05：晚於此時間才啟動（排程延遲／手動補跑），第一次查詢抽樣全有當日線即觸發，不再等 15 分比對
-END_AT_ET   = (23, 0)
+END_AT_ET   = (23, 45)     # 2026-12-03：23:00→23:45（新時間表 19:05／夏令 20:05 才開始；cron-job.org 23:00 起的保底已不存在）
 JOB_BUDGET_S = 5 * 3600 + 45 * 60   # GitHub job 上限 6h，留餘裕
 # DC_URL 已搬到 courier/outbound.dc_v3_update（2026-10-16）
 DRY_RUN     = os.getenv("GATE_DRY_RUN", "0").strip() == "1"
@@ -223,7 +224,7 @@ def main():
         if now >= deadline or time.time() - t0 > JOB_BUDGET_S:
             rec["finished"] = "deadline"
             save()
-            _log("到收工時間 DC 仍未完成 → 交給 cron-job.org 23:00 起的保底")
+            _log("到收工時間 DC 仍未完成 → 收工（⚠️ 已沒有 cron-job.org 保底，需人工看）")
             return 0
         _log("DC 尚未完成 → 續打 /v3-update（斷了接著跑）")
         trigger_dc()

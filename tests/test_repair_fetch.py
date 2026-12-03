@@ -492,5 +492,92 @@ import run_tickets as RT   # noqa: E402
 v = RT.classify({"type": "fetch_request"}, {})
 check("run_tickets 把 fetch_request 交給補抓站", v[0] == "needs_human" and v[1] == "fetch_request", v)
 
+# ══ 2026-12-03 新時間表：兩把依序用光、時間窗、日常那把保護 ══
+class FakeTD2(FakeTD):
+    """兩把：各自的當日用量；next_key 換把。"""
+    def __init__(self, have, usages, quota_at=None):
+        super().__init__(have)
+        self.us, self.k, self.quota_at, self.by_key = list(usages), 0, quota_at or {}, [0] * len(usages)
+
+    def usage(self):
+        self.us[self.k] += 1           # 查詢本身計 1
+        return self.us[self.k] - 1
+
+    def next_key(self):
+        if self.k + 1 >= len(self.us):
+            return False
+        self.k += 1
+        return True
+
+    def series(self, sym, interval, a, b):
+        if self.k in self.quota_at and self.by_key[self.k] >= self.quota_at[self.k]:
+            return "quota_day", None
+        self.us[self.k] += 1
+        self.by_key[self.k] += 1
+        self.calls += 1
+        ds = [d for d in self.have.get(sym, []) if a <= d <= b]
+        return ("ok", td_values(interval, ds)) if ds else ("not_found", None)
+
+
+def mk_m(n):
+    m = FakeMongo()
+    m.put("FetchJobs", {"_id": "J9", "status": "queued", "stages": [{"name": "s"}], "sources": ["td"], "created_at": "x"})
+    for k in range(n):
+        m.put("FetchItems", {"_id": "J9|s|1day|S%d" % k, "job": "J9", "stage": "s", "interval": "1day", "symbol": "S%d" % k,
+                             "dates": ["2025-03-03"], "status": "pending"})
+    return m
+
+
+HAVE = {"S%d" % k: ["2025-03-03"] for k in range(10)}
+T = FakeTD2(HAVE, [RF.TD_CAP - 3, RF.TD_CAP - 4])
+m9 = mk_m(10)
+s = RF.run_jobs(m9, T, None, FakeHF(), log.append, False, 0)
+check("12-03 第一把到上限 → 換第二把繼續、第二把也到上限才停", s["stopped"] == "td_cap" and T.by_key == [2, 3]
+      and sum(1 for _ in m9.find("CommData", "FetchItems", {"status": "pending"})) == 5, (s, T.by_key))
+T = FakeTD2(HAVE, [RF.TD_CAP - 3])
+s = RF.run_jobs(mk_m(10), T, None, FakeHF(), log.append, False, 0)
+check("12-03 只有一把（不准用日常那把）→ 照舊到上限停", s["stopped"] == "td_cap" and T.by_key == [2], (s, T.by_key))
+T = FakeTD2(HAVE, [0, 0], quota_at={0: 3})
+m9 = mk_m(5)
+s = RF.run_jobs(m9, T, None, FakeHF(), log.append, False, 0)
+check("12-03 第一把 TD 回當日用盡 → 換第二把重抓同一筆、全部完成", not s["stopped"] and T.by_key == [3, 2]
+      and sum(1 for _ in m9.find("CommData", "FetchItems", {"status": "ok"})) == 5, (s, T.by_key))
+T = FakeTD2(HAVE, [0, 0], quota_at={0: 1, 1: 1})
+s = RF.run_jobs(mk_m(5), T, None, FakeHF(), log.append, False, 0)
+check("12-03 兩把都回當日用盡 → 停", s["stopped"] == "td_quota_day" and T.by_key == [1, 1], (s, T.by_key))
+
+UTC = dt.timezone.utc
+check("12-03 時間窗：UTC 15:00 → 還有 8.5 小時", RF.window_left_s(dt.datetime(2026, 12, 3, 15, 0, tzinfo=UTC)) == 8 * 3600 + 1800)
+check("12-03 時間窗：UTC 23:30 後 → 0（不開始）", RF.window_left_s(dt.datetime(2026, 12, 3, 23, 40, tzinfo=UTC)) == 0)
+check("12-03 時間窗：UTC 00:30（DC 剛開始）→ 還有 23 小時", RF.window_left_s(dt.datetime(2026, 12, 4, 0, 30, tzinfo=UTC)) == 23 * 3600)
+
+ET9 = RF.ET
+LT = RF.last_trading_day
+check("12-03 最近交易日：週四 10:00 → 週三", LT(dt.datetime(2026, 12, 3, 10, 0, tzinfo=ET9), set()) == dt.date(2026, 12, 2))
+check("12-03 最近交易日：週四 19:30 → 週四", LT(dt.datetime(2026, 12, 3, 19, 30, tzinfo=ET9), set()) == dt.date(2026, 12, 3))
+check("12-03 最近交易日：週日 → 週五", LT(dt.datetime(2026, 12, 6, 10, 0, tzinfo=ET9), set()) == dt.date(2026, 12, 4))
+check("12-03 最近交易日：週一 10:00、上週五休市 → 上週四",
+      LT(dt.datetime(2026, 12, 28, 10, 0, tzinfo=ET9), {"2026-12-25"}) == dt.date(2026, 12, 24))
+mm = FakeMongo()
+mm.col("StockData", "Configs")["c"] = {"_id": "c", "type": "market_calendar", "holidays": []}
+mm.col("StockData", "System_State")["g"] = {"_id": "g", "id": "global", "after_hours_done_2026-12-02": True}
+check("12-03 日常那把：最近交易日 DC 已完成 → 可用",
+      RF.daily_key_allowed(mm, dt.datetime(2026, 12, 3, 10, 0, tzinfo=ET9)) == (True, "2026-12-02"))
+check("12-03 日常那把：DC 還沒完成（週四 19:30 手動跑）→ 不用",
+      RF.daily_key_allowed(mm, dt.datetime(2026, 12, 3, 19, 30, tzinfo=ET9)) == (False, "2026-12-03"))
+
+os.environ["TWELVE_KEY"], os.environ["TWELVE_KEY_2"] = "REPAIRKEY", "DAILYKEY"
+lg = []
+r = TDM.RepairTD(lg.append)
+check("12-03 RepairTD 預設不碰日常那把", r.key == "REPAIRKEY" and not r.next_key(), r.key)
+r = TDM.RepairTD(lg.append, allow_daily=True)
+ok1 = r.key == "REPAIRKEY" and r.next_key() and r.key == "DAILYKEY" and not r.next_key()
+check("12-03 RepairTD allow_daily：補抓那把 → 日常那把", ok1 and r.label() == "日常那把")
+check("12-03 換把日誌不印鑰匙", bool(lg) and all("KEY" not in x for x in lg), lg)
+os.environ["TWELVE_KEY_2"] = "REPAIRKEY"
+check("12-03 兩把相同時不算第二把", not TDM.RepairTD(lg.append, allow_daily=True).next_key())
+os.environ.pop("TWELVE_KEY_2")
+check("12-03 沒設第二把 → 只用補抓那把", not TDM.RepairTD(lg.append, allow_daily=True).next_key())
+
 print("\n通過 %d、失敗 %d" % (len(PASS), len(FAIL)))
 sys.exit(1 if FAIL else 0)

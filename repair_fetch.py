@@ -10,7 +10,9 @@ repair_fetch.py — 補抓站：常備的外部源補抓機制（2026-12-02，Ju
   1. 預審：status=draft 的需求，核格式、算規模（支數、筆數、預估 credits／晚數、超出深度、無代號對應）→ FetchJobs.estimate，
      並在工單追加一則 progress。沒有 Jun 確認（窗口設 queued）不開抓。
   2. 執行：queued／running 的需求按 priority、created_at 跑當前段；同支同級別同段一次請求蓋住所有日期
-     （5 分每 84 個日曆天一段）。TWELVE_KEY 當天用量（/api_usage）到 TD_CAP（760）就停，隔晚續跑。
+     （5 分每 84 個日曆天一段）。TWELVE_KEY 當天用量（/api_usage）到 TD_CAP 就停，隔晚續跑。
+     ➕ 2026-12-03 Jun 新時間表：改由 cron-job.org 每天 UTC 15:00 觸發（不再由夜間鏈觸發）；先用 TWELVE_KEY 到 TD_CAP，
+     最近交易日 DC 盤後已完成才再用 TWELVE_KEY_2 到 TD_CAP；UTC 23:30（STOP_UTC）後不開始、不續抓。
   3. 關卡：gate 段跑完 → wait_ack；本地端寫 stages[i].ack=true 後下一晚進下一段。
   4. 寫出順序：先把數據 commit 到 dataset，**之後**才更新 FetchItems 狀態（中途斷掉頂多重抓，不會有「狀態 ok 但沒數據」）。
   5. Polygon 伴隨比對（Jun 12-02）：TD 抓到的近兩年項目隨機抽 POLY_SAMPLE，同範圍抓 Polygon 比開高低收量，
@@ -32,9 +34,11 @@ ET = ZoneInfo("America/New_York")
 DB, JOBS, ITEMS, TICKETS = "CommData", "FetchJobs", "FetchItems", "Tickets"
 INTERVALS = ("1day", "5min")
 SOURCES = ("td",)
-TD_CAP = 760                 # 每個額度日 TWELVE_KEY 當日用量（daily_usage；12-02 修，原誤讀 current_usage）上限。12-02 原 600；同日 Jun「照範圍改」DC 盤後改第二把優先、
+TD_CAP = 790                 # 2026-12-03 Jun 新時間表：補抓站 UTC 15:00 起把兩把剩下的用光，每把各留 10（手動查詢）。
+                             # 以下為舊註解：每個額度日 TWELVE_KEY 當日用量（daily_usage；12-02 修，原誤讀 current_usage）上限。12-02 原 600；同日 Jun「照範圍改」DC 盤後改第二把優先、
                              # 第一把整把留給補抓站 → 760（留約 40 給 BC 定稿閘門 8×輪詢、raw_writer）
-TD_NIGHT = 700               # 估晚數用（實際上限 760，扣閘門與重試）
+TD_NIGHT = 950               # 估天數用（12-03 新時間表：平日兩把扣 DC 盤後約 950、週末約 1,580，取保守值）
+STOP_UTC = (23, 30)          # 12-03：UTC 23:30 後不開始、不續抓（UTC 午夜額度重置，00:05 DC 盤後要用新一天的日常那把）
 USAGE_EVERY = 50             # 每幾次請求重查一次 /api_usage（查一次本身也計 1 個當日額度；12-02 由 20 改 50）
 USAGE_RETRY_S = 65           # 查用量失敗：等這麼久再查一次；仍查不到 → 當晚 TD 線停（保守，不再當成 0）
 TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）
@@ -309,12 +313,51 @@ class Budget:
             self.since += 2      # 兩次失敗的查詢也可能計次
 
     def ok(self):
-        if self.base is None or self.since >= USAGE_EVERY:
-            self.refresh()
-        return self.base + self.since < self.cap
+        while True:
+            if self.base is None or self.since >= USAGE_EVERY:
+                self.refresh()
+            if self.base + self.since < self.cap:
+                return True
+            if self.unknown or not self._next():      # 查不到用量就停，不換把（保守）
+                return False
+
+    def switch(self):
+        """TD 回當日用盡：換下一把（有的話）並重查用量。"""
+        return self._next()
+
+    def _next(self):
+        nk = getattr(self.td, "next_key", None)
+        if nk is None or not nk():
+            return False
+        self.base, self.since, self.unknown = None, 0, False
+        return True
 
     def spent(self, n=1):
         self.since += n
+
+
+def window_left_s(now_utc):
+    """12-03：距 UTC 23:30 還有幾秒；已過（23:30～24:00）回 0＝不開始。"""
+    stop = now_utc.replace(hour=STOP_UTC[0], minute=STOP_UTC[1], second=0, microsecond=0)
+    return max(0, int((stop - now_utc).total_seconds()))
+
+
+def last_trading_day(now_et, holidays):
+    """最近一個「盤後該跑完」的交易日：今天是交易日且已過 16:00 → 今天；否則往前找。"""
+    d = now_et.date()
+    if not (d.weekday() < 5 and d.isoformat() not in holidays and now_et.hour >= 16):
+        d -= dt.timedelta(days=1)
+        while d.weekday() >= 5 or d.isoformat() in holidays:
+            d -= dt.timedelta(days=1)
+    return d
+
+
+def daily_key_allowed(mongo, now_et):
+    """12-03：最近交易日 DC 盤後已完成（System_State global.after_hours_done_<日>）才准用日常那把。回 (bool, 日期)。"""
+    cal = mongo.find_one("StockData", "Configs", {"type": "market_calendar"}) or {}
+    d = last_trading_day(now_et, set(cal.get("holidays") or []))
+    g = mongo.find_one("StockData", "System_State", {"id": "global"}) or {}
+    return bool(g.get("after_hours_done_%s" % d.isoformat())), d.isoformat()
 
 
 def mongo_mb(mongo):
@@ -351,13 +394,13 @@ def do_precheck(mongo, log, dry_run, cap_mb):
         if old.get("items") == est["items"] and old.get("credits") == est["credits"] and old.get("errors") == est["errors"]:
             continue
         n += 1
-        log("[補抓站] 預審 1 張：%d 筆、%d 支、約 %d credits、約 %d 晚、格式錯 %d、超出深度 %d、無代號對應 %d" % (
+        log("[補抓站] 預審 1 張：%d 筆、%d 支、約 %d credits、約 %d 天、格式錯 %d、超出深度 %d、無代號對應 %d" % (
             est["items"], est["symbols"], est["credits"], est["nights"], est["bad_items"], est["out_of_range"],
             est["no_symbol_map"]))
         if dry_run:
             continue
         mongo.update_one(DB, JOBS, {"_id": job["_id"], "status": "draft"}, {"$set": {"estimate": est, "updated_at": now_iso()}})
-        note = ("補抓站預審：%d 筆（%d 支、%d 個代號×日），預估 %d credits、約 %d 晚；超出 TD 深度 %d 個代號×日、"
+        note = ("補抓站預審：%d 筆（%d 支、%d 個代號×日），預估 %d credits、約 %d 天；超出 TD 深度 %d 個代號×日、"
                 "無代號對應 %d 個代號×日；格式錯 %d 筆%s。等 Jun 確認後開抓。") % (
             est["items"], est["symbols"], est["symbol_dates"], est["credits"], est["nights"], est["out_of_range"],
             est["no_symbol_map"], est["bad_items"], ("；需求格式：" + "；".join(est["errors"])) if est["errors"] else "")
@@ -540,6 +583,11 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                     if st is not None and st.get("reason") == "plan_restricted":
                         st["poly_probe"] = poly_probe(pg, it, now_fn().date())
                 budget.spent(c)
+                if st is None and budget.switch():        # 12-03：這把當日用盡 → 換下一把重抓這筆
+                    if budget.ok():
+                        st, rows, c2 = fetch_item(td, it, log)
+                        budget.spent(c2)
+                        c += c2
                 if st is None:
                     summary["stopped"] = "td_quota_day"
                     done_all = False
@@ -565,7 +613,7 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                     sets["status"] = "wait_ack"
                 mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": sets})
                 if stage["status"] == "wait_ack":
-                    ticket_progress(mongo, job, "補抓站：「%s」段已跑完，請確認後把 stages.%d.ack 設為 true，下一晚進下一段。" % (stage["name"], i))
+                    ticket_progress(mongo, job, "補抓站：「%s」段已跑完，請確認後把 stages.%d.ack 設為 true，下一次（每天 UTC 15:00）進下一段。" % (stage["name"], i))
             if stage["status"] == "wait_ack":
                 break
         if jstat["items"]:
@@ -577,7 +625,7 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                 mongo.update_one(DB, JOBS, {"_id": job["_id"]},
                                  {"$set": {"progress.last_run": dict(jstat, at=now_iso(), left=left)},
                                   "$inc": {"progress.total_items": jstat["items"], "progress.total_credits": jstat["credits"]}})
-                ticket_progress(mongo, job, "補抓站本晚：處理 %d 筆（ok %d／partial %d／missing %d），用 %d credits；還剩 %d 筆，約 %d 晚。" % (
+                ticket_progress(mongo, job, "補抓站本次：處理 %d 筆（ok %d／partial %d／missing %d），用 %d credits；還剩 %d 筆，約 %d 天。" % (
                     jstat["items"], jstat["ok"], jstat["partial"], jstat["missing"], jstat["credits"], left,
                     -(-left // TD_NIGHT) if left else 0))
     if cmp_rows:
@@ -785,7 +833,15 @@ def cmd_run(a):
     log = print
     log("[補抓站] Mongo 約 %.0f MB" % cap_mb)
     n = do_precheck(mongo, log, a.dry_run, cap_mb)
-    td = RepairTD(log)
+    left = window_left_s(dt.datetime.now(dt.timezone.utc))
+    if left <= 0 and not a.dry_run:
+        log("[補抓站] 已過 UTC %02d:%02d（額度日快結束，留給 00:05 DC 盤後），本次不抓" % STOP_UTC)
+        mongo.close_all()
+        return 0
+    allow, d = daily_key_allowed(mongo, dt.datetime.now(ET))
+    log("[補抓站] 日常那把：%s（最近交易日 %s DC 盤後%s）" % ("可用" if allow else "不用", d, "已完成" if allow else "未完成"))
+    td = RepairTD(log, allow_daily=allow)
+    budget_s = min(a.budget_min * 60, left)
     if a.dry_run or not td.ready():
         if not td.ready():
             log("[補抓站] ⚠️ 沒有 TWELVE_KEY，只做預審")
@@ -799,9 +855,9 @@ def cmd_run(a):
     if pg is not None:
         pg.PG_PAUSE = PG_SHADOW_PAUSE          # 安全第一：Polygon 每 30 秒最多 1 次
     t0 = time.monotonic()
-    s = run_jobs(mongo, td, pg, hf, log, False, a.budget_min * 60)
+    s = run_jobs(mongo, td, pg, hf, log, False, budget_s)
     from courier import github as GH
-    sh = run_shadow(mongo, pg, hf, lambda: GH.busy_workflow(PG_GUARD), log, t0 + a.budget_min * 60)
+    sh = run_shadow(mongo, pg, hf, lambda: GH.busy_workflow(PG_GUARD), log, t0 + budget_s)
     if sh["cmp_rows"]:
         write_poly(hf, sh["cmp_rows"], dt.datetime.now(ET).date().isoformat(), log)
     log("[補抓站] Polygon 備份線：抓 %d 個日期、核對 %d 筆、清除 %d 個臨時檔%s" % (

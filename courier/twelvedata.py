@@ -118,16 +118,37 @@ USAGE_URL = "https://api.twelvedata.com/api_usage"
 
 
 class RepairTD:
-    """補抓站的 TD：任意級別、起訖日、不復權、美東時區。金鑰只在門內讀 TWELVE_KEY；用完就停，不碰日常那把 TWELVE_KEY_2（Jun 12-02）。
+    """補抓站的 TD：任意級別、起訖日、不復權、美東時區。金鑰只在門內讀。
+    先用補抓那把 TWELVE_KEY；2026-12-03 Jun 新時間表：allow_daily=True（呼叫端確認最近交易日 DC 盤後已完成）時，
+    補抓那把到上限／當日用盡後換日常那把 TWELVE_KEY_2（next_key）。allow_daily=False 時不碰日常那把（同 12-02）。
     series() 回 (狀態, values)：ok／not_found／plan_restricted／quota_day／error；例外只記類型，不帶網址（DANGER_ZONES 三十）。"""
     PAUSE = 8.5         # TD basic 8 credits/分鐘
 
-    def __init__(self, log, sleep=time.sleep, get=None):
-        self.key, self.last, self.calls = os.environ.get("TWELVE_KEY", ""), 0.0, 0
+    def __init__(self, log, sleep=time.sleep, get=None, allow_daily=False):
+        k1 = os.environ.get("TWELVE_KEY", "").strip()
+        k2 = os.environ.get("TWELVE_KEY_2", "").strip()
+        self._keys = [("補抓那把", k1)] if k1 else []
+        if allow_daily and k2 and k2 != k1:
+            self._keys.append(("日常那把", k2))
+        self._ki = 0
+        self.key = self._keys[0][1] if self._keys else ""
+        self.last, self.calls = 0.0, 0
         self._log, self._sleep, self._get = log, sleep, get or requests.get
 
     def ready(self):
         return bool(self.key)
+
+    def label(self):
+        return self._keys[self._ki][0] if self._keys else "-"
+
+    def next_key(self):
+        """換下一把；沒有下一把回 False。日誌只印「哪一把」，不印鑰匙。"""
+        if self._ki + 1 >= len(self._keys):
+            return False
+        self._ki += 1
+        self.key = self._keys[self._ki][1]
+        self._log("[補抓站] 換%s" % self.label())
+        return True
 
     def usage(self):
         """當前額度日（UTC 午夜＝冬令美東 19:00 重置）已用 credits；查不到回 None。

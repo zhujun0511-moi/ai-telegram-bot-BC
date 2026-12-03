@@ -138,11 +138,9 @@ def main():
         if step["conclusion"] != "success":
             failed.append(name)
             _log(f"⚠️ {name} 失敗，繼續跑後面各步（各步互不依賴；bars_daily 讀不到 actions.csv 會自己延後建檔）")
-    # 2026-12-02 補抓站（Jun「做成常備的部分」）：只觸發、不等——有排隊需求時可能跑好幾小時，不佔本鏈時限；
+    # （12-03 起停用，見下）2026-12-02 補抓站（Jun「做成常備的部分」）：只觸發、不等——有排隊需求時可能跑好幾小時，不佔本鏈時限；
     # 排在所有步驟之後，TWELVE_KEY 才不會和 raw_writer 搶每分鐘額度。前面有步驟失敗也照樣觸發。
-    rec["repair_fetch"] = ("dispatched" if GH.dispatch_chain_step(
-        "repair_fetch.yml", "BC", repos["BC"], {"dry_run": "1" if a.dry_run else "0"}) else "dispatch_failed")
-    _log(f"補抓站：{rec['repair_fetch']}（不等結果）")
+    # 2026-12-03 Jun 新時間表：補抓站改由 cron-job.org 每天 UTC 15:00 觸發，本鏈不再觸發（夜裡跑會吃到下一個額度日）。
     if failed:
         rec["finished"], rec["finished_at"] = "failed", _hm()
         save()

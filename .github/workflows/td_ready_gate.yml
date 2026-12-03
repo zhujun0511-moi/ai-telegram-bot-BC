@@ -5,9 +5,9 @@ name: TD Ready Gate (日線定稿閘門)
 # GitHub 排程常延遲）。BC 公開＝Actions 免費。設計見 td_ready_gate.py 檔頭。
 # 21:10 UTC＝17:10 EDT／16:10 EST（冬令程式自己等到 17:15 ET 再開始）。
 
+# 2026-12-03 Jun 新時間表：拿掉 GitHub 排程（常延遲數小時）；改由 cron-job.org UTC 00:05／00:35 週二～六 dispatch
+# （＝美東週一～五晚 19:05／19:35，夏令 20:05／20:35；額度日＝UTC 日）。
 on:
-  schedule:
-    - cron: "10 21 * * 1-5"
   workflow_dispatch:
     inputs:
       dry_run:
