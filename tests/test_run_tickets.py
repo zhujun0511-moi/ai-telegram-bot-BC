@@ -120,5 +120,20 @@ except ValueError:
     check("progress 沒寫 note 擋下", True)
 check("progress 不在一般回覆類型裡（不會結案）", "progress" not in RT.REPLY_KINDS)
 
+# 2026-12-03：fetch_done
+_fd = {"job": "local-fetch_request-x", "items": 456, "ok": 431, "partial": 12, "missing": 13, "credits": 549,
+       "result_dir": "_repair/results/local-fetch_request-x/"}
+check("fetch_done 合格通過", RT.validate_reply("fetch_done", dict(_fd), "完成") is None)
+check("fetch_done 沒寫 note 擋下", RT.validate_reply("fetch_done", dict(_fd), "") is not None)
+check("fetch_done 缺欄位擋下", RT.validate_reply("fetch_done", {k: v for k, v in _fd.items() if k != "credits"}, "n") is not None)
+check("fetch_done 數字為 0 可通過", RT.validate_reply("fetch_done", dict(_fd, missing=0), "n") is None)
+check("fetch_done 數字負數／字串／布林擋下", all(RT.validate_reply("fetch_done", dict(_fd, ok=v), "n") is not None
+                                          for v in (-1, "431", True, 1.5)))
+check("fetch_done 路徑不在 _repair/results/ 擋下",
+      RT.validate_reply("fetch_done", dict(_fd, result_dir="_repair/shadow/x"), "n") is not None)
+check("fetch_done job 空擋下", RT.validate_reply("fetch_done", dict(_fd, job=" "), "n") is not None)
+_q, _u = RT.reply_update({"_id": "local-x", "round": 1}, "fetch_done", dict(_fd), "完成", "2026-12-03T16:00:00-05:00")
+check("fetch_done 會結案", _u["$set"]["status"] == "replied" and _u["$push"]["replies"]["kind"] == "fetch_done")
+
 print("\n通過 %d／失敗 %d" % (len(PASS), len(FAIL)))
 sys.exit(1 if FAIL else 0)

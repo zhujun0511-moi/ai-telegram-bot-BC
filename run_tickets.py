@@ -41,8 +41,11 @@ REPLY_KINDS = {
     # 2026-11-21（Jun 同意；登記 MongoDB_Standard_v3「2026-11-21 新增登記」）：兩種都 note 必填、結案
     "cannot_verify":  (),                        # 我方無法核對／是數據源特性 → 本地端自定規則
     "no_change":      (),                        # 規則表／名冊已有正確資料；note 寫明版本與列
+    # 2026-12-03（Jun 同意；登記 MongoDB_Standard_v3「2026-12-03 新增登記」）：fetch_request 補抓全部完成、note 必填、結案
+    "fetch_done":     ("job", "items", "ok", "partial", "missing", "credits", "result_dir"),
 }
-NOTE_REQUIRED = ("unknown", "cannot_verify", "no_change")
+NOTE_REQUIRED = ("unknown", "cannot_verify", "no_change", "fetch_done")
+FETCH_DONE_COUNTS = ("items", "ok", "partial", "missing", "credits")
 PROGRESS_KIND = "progress"                       # 只追加進度說明、status 維持 working（不在 REPLY_KINDS）
 DELISTED_REASONS = ("acquired", "merged", "spun_off", "deregistered", "exchange_delist")
 
@@ -65,6 +68,11 @@ def validate_reply(kind, body, note):
     for k in REPLY_KINDS[kind]:
         if k not in body:
             return "%s 缺 body.%s" % (kind, k)
+        if kind == "fetch_done" and k in FETCH_DONE_COUNTS:
+            v = body[k]
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                return "fetch_done 的 body.%s 要是非負整數" % k
+            continue
         if body[k] in (None, "", []) and not (kind == "halted" and k == "expected_resume"):
             return "%s 的 body.%s 不能空" % (kind, k)
     if "identity_version" in REPLY_KINDS[kind]:
@@ -82,6 +90,11 @@ def validate_reply(kind, body, note):
             return "delisted 的 successor 要是代號字串（或不填）"
     if kind == "market_changed" and not (isinstance(body["new_market"], str) and body["new_market"].strip()):
         return "market_changed 的 new_market 要寫交易所代碼（例 XNYS、XNAS）或 OTC"
+    if kind == "fetch_done":
+        if not (isinstance(body["job"], str) and body["job"].strip()):
+            return "fetch_done 的 job 要是 FetchJobs 的 _id 字串"
+        if not (isinstance(body["result_dir"], str) and body["result_dir"].startswith("_repair/results/")):
+            return "fetch_done 的 result_dir 要以 _repair/results/ 開頭"
     return None
 
 
