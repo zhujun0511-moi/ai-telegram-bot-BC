@@ -13,6 +13,8 @@ td_ready_gate.py — TD 當日日線「定稿閘門」：確認資料定稿才�
   4. 觸發後每 30 分查 Mongo System_State{id:global}.after_hours_done_{date}：未完成就再打一次
      （保留原 cron「每 30 分續打、DC 斷了接著跑」的功能）；完成即收工；最晚 END_AT_ET
   5. 每晚觀測寫 System_State{id:td_ready_gate}（首見/定稿/觸發/續打/完成時間），供健康報告
+  6. 2026-12-02：第二輪啟動時前一輪已觸發而 DC 未完成 → 沿用紀錄、直接盯梢（resumed_at／takeovers）；
+     觸發後再睡一輪會超過本輪時限 → finished="handover" 主動收工（不睡進 GitHub 超時被砍）
 保底二：cron-job.org 改 23:00/23:30/00:00 各打一次（GitHub 失靈時才真正起作用；DC 冪等）。
 
 env：MONGO_URI、TWELVE_KEY_2（12-02 日常先用，用完換 TWELVE_KEY）、TWELVE_KEY、WEBHOOK_SECRET、DC_URL（預設 DC HF Space 根網址）、GATE_DRY_RUN=1＝只觀測不觸發
@@ -105,6 +107,24 @@ def keep_existing(prev, today_iso):
     return bool(prev) and prev.get("date") == today_iso and bool(prev.get("triggered_at")) and not prev.get("dry_run")
 
 
+def resume_record(rec, prev, now_hm):
+    """2026-12-02：第二輪接手（前一輪已觸發 DC、DC 未完成）→ 就地沿用前一輪紀錄（不覆蓋首見／定稿／觸發時間），
+    記 resumed_at、takeovers；finished 清空。就地改 rec（save() 閉包引用同一個 dict）。"""
+    keep = {k: v for k, v in prev.items() if k != "_id"}
+    rec.update(keep)
+    rec["resumed_at"] = now_hm
+    rec["takeovers"] = int(prev.get("takeovers") or 0) + 1
+    rec["finished"] = None
+    return rec
+
+
+def should_handover(elapsed_s, watch_s=None, budget_s=None):
+    """2026-12-02：再睡一輪盯梢就會超過本輪時限（GitHub 會直接砍、不留紀錄）→ 主動交棒收工。"""
+    watch_s = WATCH_MIN * 60 if watch_s is None else watch_s
+    budget_s = JOB_BUDGET_S if budget_s is None else budget_s
+    return elapsed_s + watch_s > budget_s
+
+
 def main():
     t0 = time.time()
     now = dt.datetime.now(ET)
@@ -128,15 +148,26 @@ def main():
 
     done_key = f"after_hours_done_{today.isoformat()}"
     deadline = min(_at(today, END_AT_ET), now + dt.timedelta(seconds=JOB_BUDGET_S))
+
+    # 2026-12-02：前一輪已觸發 DC 而 DC 未完成（例：排程那輪觸發後超時被砍）→ 接手盯梢，不重等定稿、不重觸發
+    resumed = False
+    if not (M.find_one("StockData", "System_State", {"id": "global"}) or {}).get(done_key):
+        prev_rec = M.find_one("StockData", "System_State", {"id": "td_ready_gate"})
+        if keep_existing(prev_rec, today.isoformat()):
+            resume_record(rec, prev_rec, _hm(now))
+            save()
+            resumed = True
+            _log(f"前一輪已於 {rec.get('triggered_at')} 觸發 DC、DC 未完成 → 接手盯梢（第 {rec['takeovers']} 次接手），不重等定稿")
+
     start = _at(today, START_AT_ET)
-    if now < start:
+    if not resumed and now < start:
         _log(f"等到 {START_AT_ET[0]}:{START_AT_ET[1]:02d} ET 開始")
         time.sleep((start - now).total_seconds())
 
     # TWELVE_KEY／WEBHOOK_SECRET 改在門內讀（2026-10-16）
     prev = None
-    # ── 階段一：等 TD 定稿 ──
-    while True:
+    # ── 階段一：等 TD 定稿 ──（接手時跳過）
+    while not resumed:
         now = dt.datetime.now(ET)
         if (M.find_one("StockData", "System_State", {"id": "global"}) or {}).get(done_key):
             if keep_existing(M.find_one("StockData", "System_State", {"id": "td_ready_gate"}), today.isoformat()):
@@ -172,10 +203,16 @@ def main():
         time.sleep(POLL_MIN * 60)
 
     # ── 階段二：觸發 DC，之後盯到完成（未完成就續打＝斷了接著跑）──
-    trigger_dc()
-    rec["triggered_at"] = _hm()
-    save()
+    if not resumed:
+        trigger_dc()
+        rec["triggered_at"] = _hm()
+        save()
     while True:
+        if should_handover(time.time() - t0):
+            rec["finished"] = "handover"
+            save()
+            _log("再等一輪就超過本輪時限 → 交棒收工（下一輪會接手盯梢）")
+            return 0
         time.sleep(WATCH_MIN * 60)
         now = dt.datetime.now(ET)
         if (M.find_one("StockData", "System_State", {"id": "global"}) or {}).get(done_key):
