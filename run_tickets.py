@@ -199,7 +199,20 @@ def classify(ticket, facts):
 
 # ── 門外流程（連線一律經 courier/）──
 
+EMPTY_FACTS = {"overview": None, "inactive": None, "events": None, "bar_dates": None, "sec": [], "query_from": None}
+
+
+def needs_facts(ticket):
+    """要不要去 Polygon／SEC 查證據。2026-12-03：fetch_request 沒有代號（交給補抓站），
+    空代號會打到 Polygon 清單端點、回 list 讓整輪預審崩潰（12-02 13:23 ET 起連 3 次）→ 不查。"""
+    if ticket.get("type") == "fetch_request":
+        return False
+    return bool(((ticket.get("subject") or {}).get("symbol") or "").strip())
+
+
 def _facts(ticket, log):
+    if not needs_facts(ticket):
+        return dict(EMPTY_FACTS)
     from courier import polygon as PG
     from courier import public_data as PD
     sym = ((ticket.get("subject") or {}).get("symbol") or "").upper().replace("-", ".")

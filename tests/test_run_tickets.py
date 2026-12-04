@@ -135,5 +135,26 @@ check("fetch_done job 空擋下", RT.validate_reply("fetch_done", dict(_fd, job=
 _q, _u = RT.reply_update({"_id": "local-x", "round": 1}, "fetch_done", dict(_fd), "完成", "2026-12-03T16:00:00-05:00")
 check("fetch_done 會結案", _u["$set"]["status"] == "replied" and _u["$push"]["replies"]["kind"] == "fetch_done")
 
+# 2026-12-03：fetch_request／空代號不去查 Polygon（12-02 起預審崩潰）
+_fr = {"_id": "local-fetch_request-x", "type": "fetch_request", "subject": {}, "round": 2}
+check("fetch_request 不查證據", RT.needs_facts(_fr) is False)
+check("沒代號的單不查證據", RT.needs_facts({"type": "stuck", "subject": {"symbol": " "}}) is False)
+check("有代號的單照查", RT.needs_facts({"type": "stuck", "subject": {"symbol": "ABC"}}) is True)
+check("fetch_request 的 _facts 不連網、回空證據", RT._facts(_fr, print) == RT.EMPTY_FACTS)
+check("fetch_request 預審照舊交給補抓站", RT.classify(_fr, RT._facts(_fr, print))[1] == "fetch_request")
+_v = RT.classify({"type": "stuck", "subject": {}, "evidence": {}}, dict(RT.EMPTY_FACTS))
+check("空證據＋沒代號的單不崩、轉人工", _v[0] == "needs_human", _v)
+from courier import polygon as PG   # noqa: E402
+_orig = PG._tk_get
+try:
+    _calls = []
+    PG._tk_get = lambda path, params, log: (_calls.append(path), (200, {"results": [{"ticker": "A"}]}))[1]
+    check("ticket_overview 空代號不發請求、回 None", PG.ticket_overview("", print) is None and _calls == [])
+    check("ticket_overview 回 list 時回 None 不崩", PG.ticket_overview("ABC", print) is None and len(_calls) == 1)
+    PG._tk_get = lambda path, params, log: (200, {"results": {"ticker": "ABC", "active": True}})
+    check("ticket_overview 正常 dict 照舊", PG.ticket_overview("ABC", print)["ticker"] == "ABC")
+finally:
+    PG._tk_get = _orig
+
 print("\n通過 %d／失敗 %d" % (len(PASS), len(FAIL)))
 sys.exit(1 if FAIL else 0)

@@ -276,12 +276,16 @@ def _tk_get(path: str, params: dict = None, _log=print):
 
 def ticket_overview(ticker: str, _log=print) -> Optional[dict]:
     """代號現況（/v3/reference/tickers/{代號}）。None＝狀態未知；{}＝查無；dict＝精簡欄位。"""
+    if not (ticker or "").strip():   # 2026-12-03：空代號會打到清單端點（results 是 list）→ 當狀態未知
+        return None
     code, j = _tk_get(f"/v3/reference/tickers/{ticker}", None, _log)
     if code == 404:
         return {}
     if code != 200 or j is None:
         return None
     r = j.get("results") or {}
+    if not isinstance(r, dict):
+        return None
     keep = ("ticker", "name", "active", "market", "type", "primary_exchange", "cik", "composite_figi",
             "share_class_figi", "list_date", "delisted_utc")
     return {k: r.get(k) for k in keep}
