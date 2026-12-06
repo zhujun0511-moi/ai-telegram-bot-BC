@@ -1,0 +1,47 @@
+name: TMP E114 Polygon fill (臨時)
+
+# 2026-12-06 臨時（Jun 拍板例外：此單限定可用 Polygon 交付；用完連同 tools/tmp_e114u_polygon.py 刪除）。
+# 只手動觸發。公開 repo：日誌只印數量，不印代號、不印價格。記錄：handoff_subsystem_repair_fetch.md 12-06 節。
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1＝只讀工單算規模，不打 Polygon、不寫 dataset"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+  actions: read        # 看同倉庫用 Polygon 的工作有沒有在跑（讓路）
+
+concurrency:
+  group: tmp-e114u-polygon
+  cancel-in-progress: false
+
+jobs:
+  fill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pymongo requests pytz huggingface_hub pandas pyarrow
+
+      - name: Run
+        env:
+          MONGO_URI:        ${{ secrets.MONGO_URI }}
+          HF_TOKEN:         ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
+          POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
+          GITHUB_TOKEN:     ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
+          IN_DRY:           ${{ github.event.inputs.dry_run }}
+        run: |
+          if [ "$IN_DRY" = "1" ]; then python tools/tmp_e114u_polygon.py --dry-run; else python tools/tmp_e114u_polygon.py; fi
