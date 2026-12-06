@@ -9,6 +9,10 @@ on:
         description: "1＝只讀工單算規模，不打 Polygon、不寫 dataset"
         required: false
         default: "1"
+      batch:
+        description: "b1＝第一批（MPQ 代號）；b2＝第二批（舊代號，12-06 Jun 同意）"
+        required: false
+        default: "b2"
 
 permissions:
   contents: read
@@ -43,5 +47,9 @@ jobs:
           GITHUB_TOKEN:     ${{ github.token }}
           PYTHONUNBUFFERED: "1"
           IN_DRY:           ${{ github.event.inputs.dry_run }}
+          IN_BATCH:         ${{ github.event.inputs.batch }}
         run: |
-          if [ "$IN_DRY" = "1" ]; then python tools/tmp_e114u_polygon.py --dry-run; else python tools/tmp_e114u_polygon.py; fi
+          case "${IN_BATCH:-b2}" in b1|b2) ;; *) echo "batch 只能是 b1／b2"; exit 1;; esac
+          ARGS="--batch ${IN_BATCH:-b2}"
+          if [ "$IN_DRY" = "1" ]; then ARGS="$ARGS --dry-run"; fi
+          python tools/tmp_e114u_polygon.py $ARGS

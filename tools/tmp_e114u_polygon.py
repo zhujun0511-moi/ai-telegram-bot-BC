@@ -146,10 +146,160 @@ def wait_guard(log):
         time.sleep(60)
 
 
+# ── 第二批（Jun 12-06 同意）：壞日當時用舊代號的 46 代號×日 ──────────────────
+# 計畫檔在私有 dataset `<OUT>/b2/plan.json`（代號不進公開 repo）：items＝[{asset, mpq_symbol, asof_ticker 或 null,
+# entity_id, cik, share_class_figi, dates}]。舊代號先驗「那天屬於同一家」（CIK 或 share_class_figi 相同）才抓；
+# asof_ticker 為 null 的先查 Polygon 代號變更事件找當時代號，查不到記 not_in_polygon。
+
+def norm_cik(c):
+    c = str(c or "").strip().lstrip("0")
+    return c or None
+
+
+def same_entity(ref, it):
+    """ref＝Polygon /v3/reference/tickers/{代號}?date= 的 results；it＝計畫項。"""
+    if not isinstance(ref, dict):
+        return False
+    a, b = norm_cik(ref.get("cik")), norm_cik(it.get("cik"))
+    if a and b and a == b:
+        return True
+    f = (it.get("share_class_figi") or "").strip()
+    return bool(f) and f in (ref.get("share_class_figi"), ref.get("composite_figi"))
+
+
+def ticker_on(events, day):
+    """events＝[{date, ticker}]（舊到新）→ day 當時的代號；day 早於第一筆事件回 None。"""
+    cur = None
+    for e in events or []:
+        if e.get("date") and e["date"] <= day and e.get("ticker"):
+            cur = e["ticker"]
+    return cur
+
+
+def resolve_b2(pg, items, events_fn, log):
+    """→ {(mpq_symbol, 日期): (Polygon 代號 或 None, 狀態)}；狀態 pending／asof_unknown／asof_mismatch。"""
+    from courier.polygon import PG_BASE
+    out, n_ref = {}, 0
+    for it in items:
+        sym, ds = it["mpq_symbol"], sorted(it["dates"])
+        tk_by_day = {}
+        if it.get("asof_ticker"):
+            tk_by_day = {d: it["asof_ticker"] for d in ds}
+        else:
+            ev = None
+            for ident in (sym, (it.get("share_class_figi") or "")):
+                if ident:
+                    ev = events_fn(ident)
+                    if ev:
+                        break
+            tk_by_day = {d: ticker_on(ev, d) for d in ds}
+        for tk in sorted({t for t in tk_by_day.values() if t}):
+            days = sorted(d for d, t in tk_by_day.items() if t == tk)
+            ok = True
+            for d in sorted({days[0], days[-1]}):          # 首尾兩天都要屬於同一家
+                j = pg._get("%s/v3/reference/tickers/%s" % (PG_BASE, tk), {"date": d})
+                n_ref += 1
+                if not same_entity((j or {}).get("results"), it):
+                    ok = False
+                    break
+            for d in days:
+                out[(sym, d)] = (tk, "pending" if ok else "asof_mismatch")
+        for d, t in tk_by_day.items():
+            if not t:
+                out[(sym, d)] = (None, "asof_unknown")
+    log("[臨時 Polygon] 第二批：代號驗證 %d 次；可抓 %d、代號不符 %d、查不到當時代號 %d" % (
+        n_ref, sum(1 for v in out.values() if v[1] == "pending"),
+        sum(1 for v in out.values() if v[1] == "asof_mismatch"), sum(1 for v in out.values() if v[1] == "asof_unknown")))
+    return out
+
+
+def run_b2(pg, items, events_fn, log):
+    """→ (數據列, 狀態列)。狀態：ok／not_in_polygon／polygon_refused／asof_mismatch／asof_unknown。"""
+    res = resolve_b2(pg, items, events_fn, log)
+    asset = {it["mpq_symbol"]: it.get("asset") or "" for it in items}
+    by_day = {}
+    for (sym, d), (tk, st) in res.items():
+        if st == "pending":
+            by_day.setdefault(d, []).append((sym, tk))
+    got, refused = {}, set()
+    for day in sorted(by_day):
+        j = pg.grouped_raw(day)
+        if j is None:
+            refused.add(day)
+            continue
+        idx = {r.get("T"): r for r in j.get("results") or []}
+        for sym, tk in by_day[day]:
+            r = idx.get(tk)
+            if r is not None:
+                try:
+                    got[(sym, day)] = bar_row(asset[sym], sym, tk, day, r, "grouped_asof")
+                except (KeyError, TypeError, ValueError):
+                    pass
+    rows, status = [], []
+    for (sym, d) in sorted(res):
+        tk, st = res[(sym, d)]
+        if st == "pending":
+            if (sym, d) in got:
+                rows.append(got[(sym, d)])
+                st = "ok"
+            else:
+                st = "polygon_refused" if d in refused else "not_in_polygon"
+        status.append({"asset": asset[sym], "symbol": sym, "polygon_ticker": tk or "", "date": d, "status": st,
+                       "method": "grouped_asof" if st == "ok" else ""})
+    log("[臨時 Polygon] 第二批 grouped：日期 %d 個，拒絕／無回應 %d 個，命中 %d 筆" % (len(by_day), len(refused), len(got)))
+    return rows, status
+
+
+def main_b2(a, log):
+    from courier import keys
+    from courier.dataset import RawHF
+    repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
+    hf = RawHF(write=not a.dry_run, repo=repo, written_by="BC tmp_e114u_polygon b2")
+    txt = hf.read(OUT + "/b2/plan.json")
+    if not txt:
+        log("[臨時 Polygon] ❌ 找不到第二批計畫檔")
+        return 1
+    items = json.loads(txt).get("items") or []
+    log("[臨時 Polygon] 第二批計畫：%d 支、%d 代號×日" % (len(items), sum(len(it.get("dates") or []) for it in items)))
+    if a.dry_run:
+        log("[臨時 Polygon] 試跑結束（不打 Polygon、不寫 dataset）")
+        return 0
+    from courier.polygon import RawPolygon, has_key, ticket_change_events
+    if not has_key():
+        log("[臨時 Polygon] ❌ 沒有 POLYGON_KEY")
+        return 1
+    if not wait_guard(log):
+        return 1
+    pg = RawPolygon(log)
+    pg.PG_PAUSE = 15.0
+    rows, status = run_b2(pg, items, lambda ident: ticket_change_events(ident, log), log)
+    pq = to_parquet(rows)
+    st_csv = to_csv(status, ["asset", "symbol", "polygon_ticker", "date", "status", "method"])
+    cnt = {}
+    for s in status:
+        cnt[s["status"]] = cnt.get(s["status"], 0) + 1
+    man = {"ticket": TICKET, "batch": "b2", "source": "polygon", "adjusted": False, "interval": "1day",
+           "fetched_at": dt.datetime.now(ET).isoformat(timespec="seconds"),
+           "decision": "Jun 2026-12-06 例外（此單限定）＋同日同意第二批用舊代號",
+           "symbol_dates": len(status), "counts": cnt, "rows": len(rows),
+           "files": {"polygon_1day.parquet": hashlib.sha256(pq).hexdigest(),
+                     "status.csv": hashlib.sha256(st_csv.encode("utf-8")).hexdigest()},
+           "note": "symbol＝MPQ 代號；polygon_ticker＝實際查詢的當時代號；首尾日都驗過 CIK 或 share_class_figi 屬同一家才抓。"}
+    hf.add(OUT + "/b2/polygon_1day.parquet", pq)
+    hf.add(OUT + "/b2/status.csv", st_csv)
+    hf.add(OUT + "/b2/manifest.json", json.dumps(man, ensure_ascii=False, indent=1))
+    hf.flush(".", "E114 第二批：舊代號 Polygon 不復權日線（Jun 12-06）")
+    log("[臨時 Polygon] ✅ 第二批已寫 dataset：%d 列；狀態 %s" % (len(rows), json.dumps(cnt, ensure_ascii=False)))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只讀工單、算規模，不打 Polygon、不寫 dataset")
+    ap.add_argument("--batch", default="b1", choices=("b1", "b2"))
     a = ap.parse_args()
+    if a.batch == "b2":
+        return main_b2(a, print)
     log = print
     from courier import keys
     from courier import mongo
