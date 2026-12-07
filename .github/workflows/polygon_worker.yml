@@ -1,0 +1,71 @@
+name: Polygon Worker (Polygon 待辦清單工人)
+
+# 2026-12-07 新增（Jun「給 poly 加一個模塊……先進行一次任務整理……只要有任務就會繼續跑」＋「同意 push」）；
+# 取代同日上午的 repair_polygon.yml。所有要用 Polygon 的工作寫進 CommData.PolygonTasks，本工人整理（到期範本產生當天份、
+# 去重、按優先序）後切約 60 分鐘一塊做；還有剩就自己排下一棒（一天最多 20 棒）。
+# 登記：MongoDB_Standard_v3「2026-12-07 新增登記之二」。公開 repo：日誌只印數量，不印代號、不印價格。
+# 叫醒：寫入方 workflow_dispatch；workflow 層 polygon-worker（預設 queue single：重複叫醒合併成一個等候）；
+# job 層 polygon-key（queue: max：和其他用 Polygon 的工作先來先跑）。保底排程美東每天 11:17。
+on:
+  schedule:
+    - cron: "17 11 * * *"
+      timezone: "America/New_York"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1＝只數待辦與範本，不打外部、不寫"
+        required: false
+        default: "0"
+      chunk_min:
+        description: "這一棒做多久（分鐘）"
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+  actions: write        # 接力：自己排下一棒
+
+concurrency:
+  group: polygon-worker
+  cancel-in-progress: false
+
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:            # 2026-12-07 POLYGON_KEY 同組排隊：同一時間只有一個工作用鑰匙
+      group: polygon-key
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pymongo requests pytz huggingface_hub pandas pyarrow
+
+      - name: Offline tests
+        run: |
+          python tests/test_polygon_worker.py
+          python tests/test_repair_fetch.py
+
+      - name: Run
+        env:
+          MONGO_URI:        ${{ secrets.MONGO_URI }}
+          HF_TOKEN:         ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
+          POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
+          GITHUB_TOKEN:     ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
+          IN_DRY:           ${{ github.event.inputs.dry_run }}
+          IN_CHUNK:         ${{ github.event.inputs.chunk_min }}
+        run: |
+          if ! [[ "${IN_CHUNK:-60}" =~ ^[0-9]{1,3}$ ]]; then echo "chunk_min 要是數字"; exit 1; fi
+          ARGS="--chunk-min ${IN_CHUNK:-60}"
+          if [ "$IN_DRY" = "1" ]; then ARGS="$ARGS --dry-run"; fi
+          python polygon_worker.py $ARGS

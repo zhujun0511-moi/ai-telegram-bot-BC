@@ -11,6 +11,8 @@ name: Repair Fetch (補抓站)
 # 兩把剩餘額度用光，UTC 23:30 後不開始、不續抓。
 # 2026-12-07 Jun「照範圍做並 push」：本 workflow 不再打 Polygon（不給 POLYGON_KEY）；Polygon 抓取拆到 repair_polygon.yml
 # （polygon-key 同組排隊）。比對仍在這裡做，改讀 dataset 上的 Polygon 備份，沒到就下次再比。
+# ➕ 同日稍後（Jun「同意 push」Polygon 待辦清單）：repair_polygon.yml 取消；本 workflow 跑完把 Polygon 工作寫進
+#   CommData.PolygonTasks 並叫醒 polygon_worker.yml（需 actions: write＋GITHUB_TOKEN）。
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +27,7 @@ on:
 
 permissions:
   contents: read
+  actions: write       # 2026-12-07 叫醒 polygon_worker.yml（同倉庫 workflow_dispatch）
 
 concurrency:
   group: repair-fetch
@@ -56,6 +59,7 @@ jobs:
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
           TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
           TWELVE_KEY_2:     ${{ secrets.TWELVE_KEY_2 }}   # 2026-12-03 新時間表：最近交易日 DC 盤後已完成才用（程式判斷）
+          GITHUB_TOKEN:     ${{ github.token }}           # 2026-12-07 叫醒 polygon_worker.yml
           PYTHONUNBUFFERED: "1"
           IN_DRY:           ${{ github.event.inputs.dry_run }}
           IN_BUDGET:        ${{ github.event.inputs.budget_min }}

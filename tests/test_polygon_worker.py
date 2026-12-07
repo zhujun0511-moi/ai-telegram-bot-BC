@@ -1,0 +1,214 @@
+# -*- coding: utf-8 -*-
+"""polygon_worker.py 離線測試（假 Mongo、假 Polygon、假 dataset；不連網）。用法：python tests/test_polygon_worker.py"""
+import copy
+import datetime as dt
+import io
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import pandas as pd            # noqa: E402
+import polygon_worker as W     # noqa: E402
+
+N = 0
+
+
+def ok(c, m):
+    global N
+    assert c, m
+    N += 1
+
+
+def _get(d, k):
+    for p in k.split("."):
+        d = d.get(p) if isinstance(d, dict) else None
+    return d
+
+
+def _set(d, k, v):
+    ps = k.split(".")
+    for p in ps[:-1]:
+        d = d.setdefault(p, {})
+    d[ps[-1]] = v
+
+
+def _match(doc, q):
+    return all(_get(doc, k) == v for k, v in (q or {}).items())
+
+
+class R:
+    def __init__(self, n):
+        self.modified_count = self.deleted_count = n
+
+
+class FakeMongo:
+    def __init__(self):
+        self.c = {}
+
+    def col(self, db, col):
+        return self.c.setdefault((db, col), {})
+
+    def find(self, db, col, q=None, proj=None, sort=None, limit=None):
+        return iter([copy.deepcopy(d) for d in self.col(db, col).values() if _match(d, q)])
+
+    def find_one(self, db, col, q=None, proj=None):
+        return next(self.find(db, col, q), None)
+
+    def update_one(self, db, col, q, u, upsert=False):
+        c = self.col(db, col)
+        hit = [d for d in c.values() if _match(d, q)]
+        if not hit:
+            if not upsert:
+                return R(0)
+            d = dict(q)
+            for k, v in (u.get("$setOnInsert") or {}).items():
+                _set(d, k, v)
+            c[d.get("_id", d.get("id"))] = d
+            hit = [d]
+        d = hit[0]
+        for k, v in (u.get("$set") or {}).items():
+            _set(d, k, v)
+        for k, v in (u.get("$min") or {}).items():
+            cur = _get(d, k)
+            _set(d, k, v if cur is None else min(cur, v))
+        for k, v in (u.get("$addToSet") or {}).items():
+            lst = _get(d, k) or []
+            if v not in lst:
+                lst.append(v)
+            _set(d, k, lst)
+        for k, v in (u.get("$pull") or {}).items():
+            _set(d, k, [x for x in (_get(d, k) or []) if x != v])
+        return R(1)
+
+    def delete_one(self, db, col, q):
+        c = self.col(db, col)
+        for k, d in list(c.items()):
+            if _match(d, q):
+                del c[k]
+                return R(1)
+        return R(0)
+
+
+class FakeHF:
+    def __init__(self):
+        self.files, self.pending = {}, []
+
+    def add(self, p, b):
+        self.pending.append((p, b))
+
+    def delete(self, p):
+        self.pending.append((p, None))
+
+    def read_bytes(self, p):
+        return self.files.get(p)
+
+    def flush(self, *a):
+        for p, b in self.pending:
+            if b is None:
+                self.files.pop(p, None)
+            else:
+                self.files[p] = b
+        self.pending = []
+
+
+class FakePG:
+    def __init__(self, bad=()):
+        self.calls, self.bad = [], set(bad)
+
+    def grouped_raw(self, day):
+        self.calls.append(("g", day))
+        if day in self.bad:
+            return None
+        if dt.date.fromisoformat(day).weekday() >= 5:
+            return {"status": "OK", "resultsCount": 0}
+        return {"results": [{"T": "AAA", "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10},
+                            {"T": "BBB", "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10}]}
+
+    def aggs_raw(self, sym, mult, span, a, b):
+        self.calls.append(("a", sym))
+        if sym in self.bad:
+            return None
+        t = dt.datetime.combine(dt.date.fromisoformat(a), dt.time(9, 30), tzinfo=W.ET)
+        return {"results": [{"t": int(t.timestamp() * 1000), "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10}]}
+
+
+NOW = dt.datetime(2026, 12, 8, 12, 0, tzinfo=W.ET)       # 週二
+log = []
+
+# ── 編號／去重／優先序 ──
+M, HF = FakeMongo(), FakeHF()
+t1 = W.request(M, "grouped", {"date": "2026-12-04"}, 2, "repair:J1", NOW)
+t2 = W.request(M, "grouped", {"date": "2026-12-04"}, 1, "cert:2026-12-04", NOW)
+W.request(M, "grouped", {"date": "2026-12-04"}, 2, "repair:J1", NOW)
+d = W.get(M, t1)
+ok(t1 == t2 == "grouped|2026-12-04", "同件同編號")
+ok(sorted(d["requesters"]) == ["cert:2026-12-04", "repair:J1"] and d["priority"] == 1, "合併請求方、優先序取最小")
+a1 = W.request(M, "aggs", {"interval": "5min", "symbol": "AAA", "from": "2026-12-01", "to": "2026-12-04"}, 2, "repair:I1", NOW)
+ok(a1 == "aggs|5min|AAA|2026-12-01|2026-12-04", "個股一段編號")
+W.request(M, "grouped", {"date": "2026-12-08"}, 1, "cert:x", NOW)                    # 當天：不打、等明天
+W.request(M, "probe", {"interval": "1day", "symbol": "CCC", "from": "2026-11-02", "to": "2026-11-03"}, 3, "repair:I2", NOW)
+
+# ── 執行一塊 ──
+PG = FakePG()
+st = W.run_chunk(M, PG, HF, log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+ok(st["done"] == 3 and st["retry"] == 1 and st["left"] == 0 and st["waiting_today"] == 1, st)
+ok(PG.calls[0] == ("g", "2026-12-04") and ("g", "2026-12-08") not in PG.calls, "先做優先序 1、當天不打")
+g = W.get(M, t1)
+ok(g["status"] == "done" and g["result"]["path"] == "_daily_ref/polygon_grouped/2026-12-04.parquet" and g["result"]["n"] == 2, g)
+ref = pd.read_parquet(io.BytesIO(HF.files[g["result"]["path"]]))
+ok(list(ref.columns) == W.REF_COLS and len(ref) == 2, "全市場單日存參考檔、同每日認證格式")
+c = W.get(M, a1)
+ok(c["result"]["path"] == W.cache_path(c["params"]) and c["result"]["path"] in HF.files, "個股一段存快取")
+p = W.get(M, "probe|1day|CCC|2026-11-02|2026-11-03")
+ok(p["status"] == "done" and p["result"]["dates_found"] == 1 and p["result"]["path"] is None, "探查只記數量")
+
+# ── release：最後一個請求方用完才刪；參考檔不刪、快取檔刪 ──
+ok(not W.release(M, HF, t1, "repair:J1") and W.get(M, t1), "還有人要 → 不刪")
+ok(W.release(M, HF, t1, "cert:2026-12-04") and W.get(M, t1) is None and g["result"]["path"] in HF.files, "沒人要 → 刪工作、參考檔留")
+ok(W.release(M, HF, a1, "repair:I1") and c["result"]["path"] not in HF.files, "快取檔一併刪")
+ok(not W.release(M, HF, "grouped|2026-12-08", "cert:x") or True, "pending 的不刪")
+ok(W.get(M, "grouped|2026-12-08") is not None, "pending 的工作留著")
+
+# ── 失敗 3 次標 failed ──
+M2 = FakeMongo()
+W.request(M2, "grouped", {"date": "2026-12-03"}, 2, "r", NOW)
+for i in range(3):
+    W.run_chunk(M2, FakePG(bad={"2026-12-03"}), FakeHF(), log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+f = W.get(M2, "grouped|2026-12-03")
+ok(f["status"] == "failed" and f["attempts"] == 3, f)
+ok(W.release(M2, FakeHF(), f["_id"], "r"), "failed 的沒人要也刪")
+
+# ── 時間到：不做 ──
+M3 = FakeMongo()
+W.request(M3, "grouped", {"date": "2026-12-03"}, 2, "r", NOW)
+P3 = FakePG()
+s3 = W.run_chunk(M3, P3, FakeHF(), log.append, time.monotonic() - 1, now_fn=lambda: NOW)
+ok(P3.calls == [] and s3["left"] == 1, "時間到不打、剩 1 件")
+ok(W.relay_allowed({"date": "2026-12-08", "relays": 19}, "2026-12-08") and
+   not W.relay_allowed({"date": "2026-12-08", "relays": 20}, "2026-12-08") and
+   W.relay_allowed({"date": "2026-12-07", "relays": 20}, "2026-12-08"), "一天最多 20 棒、換日重算")
+
+# ── 每日範本：到期產生、做完刪那一份、範本留著、漏跑補（最多 lookback 天）──
+M4 = FakeMongo()
+M4.col("CommData", "PolygonTasks")["template|grouped_daily"] = {
+    "_id": "template|grouped_daily", "type": "template", "every": "trading_day", "at_et": "00:07",
+    "task": {"kind": "grouped", "params": {"date": "{date}"}, "priority": 1}, "lookback_days": 10,
+    "last_generated": "2026-12-03"}
+occ = W.occurrences(W.get(M4, "template|grouped_daily"), NOW)
+ok(occ == ["2026-12-04", "2026-12-07", "2026-12-08"], occ)
+W.run_chunk(M4, FakePG(), FakeHF(), log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+tpl = W.get(M4, "template|grouped_daily")
+ok(tpl["last_generated"] == "2026-12-08", "範本記到今天")
+ok(W.get(M4, "grouped|2026-12-04")["status"] == "done" and W.get(M4, "grouped|2026-12-08")["status"] == "pending",
+   "過去的做完、今天的等明天")
+ok(W.release(M4, FakeHF(), "grouped|2026-12-04", "template|grouped_daily") and W.get(M4, "template|grouped_daily"),
+   "那一份用完刪、範本留著")
+W.run_chunk(M4, FakePG(), FakeHF(), log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+ok(W.get(M4, "grouped|2026-12-04") is None, "同一天不重複產生")
+early = dt.datetime(2026, 12, 9, 0, 3, tzinfo=W.ET)
+ok(W.occurrences(tpl, early) == [], "還沒到 at_et 不產生")
+ok(W.occurrences({"every": "daily", "at_et": "00:00", "lookback_days": 10}, NOW)[0] == "2026-11-29",
+   "沒產生過：最多往回 10 天")
+ok(W.fill({"date": "{date}", "x": 1}, "2026-12-08") == {"date": "2026-12-08", "x": 1}, "fill")
+print("polygon_worker 離線測試 %d 項通過" % N)

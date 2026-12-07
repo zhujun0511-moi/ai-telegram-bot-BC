@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import repair_fetch as RF          # noqa: E402
+import polygon_worker as PW        # noqa: E402
 from courier import twelvedata as TDM   # noqa: E402
 
 PASS, FAIL = [], []
@@ -75,8 +76,17 @@ class FakeMongo:
         return next(self.find(db, col, q), None)
 
     def update_one(self, db, col, q, u, upsert=False):
-        for d in self.col(db, col).values():
+        c = self.col(db, col)
+        if upsert and not any(_match(d, q) for d in c.values()):     # 12-07 Polygon 待辦清單用 upsert
+            d = dict(q)
+            for k, v in (u.get("$setOnInsert") or {}).items():
+                _set(d, k, v)
+            c[d["_id"]] = d
+        for d in c.values():
             if _match(d, q):
+                for k, v in (u.get("$min") or {}).items():
+                    cur = _get(d, k)
+                    _set(d, k, v if cur is None else min(cur, v))
                 for k, v in (u.get("$set") or {}).items():
                     _set(d, k, v)
                 for k, v in (u.get("$inc") or {}).items():
@@ -103,7 +113,12 @@ class FakeMongo:
         return R(len(ks))
 
     def delete_one(self, db, col, q):
-        return self.delete_many(db, col, q)
+        c = self.col(db, col)
+        for k, d in list(c.items()):
+            if _match(d, q):
+                del c[k]
+                return R(1)
+        return R(0)
 
     def db_stats(self, db):
         return {"dataSize": 50e6}
@@ -424,7 +439,13 @@ RF.run_jobs(M4, FakeTD({}, plan_syms={"PLN", "PLD.A"}), None, HF4, log.append, F
             now_fn=lambda: dt.datetime(2026, 12, 2, 21, 0, tzinfo=RF.ET))
 check("12-07 主體不打 Polygon：方案限定先標 pending",
       M4.find_one("CommData", "FetchItems", {"symbol": "PLN"})["poly_probe"]["status"] == "pending")
-RF.run_polygon(M4, PG4, HF4, log.append, 1e18, now_fn=lambda: dt.datetime(2026, 12, 2, 21, 0, tzinfo=RF.ET))
+NOW4 = lambda: dt.datetime(2026, 12, 2, 21, 0, tzinfo=RF.ET)   # noqa: E731
+RF.request_polygon(M4, log.append, now_fn=NOW4)
+check("12-07 探查寫進 Polygon 待辦清單（requested）",
+      M4.find_one("CommData", "FetchItems", {"symbol": "PLN"})["poly_probe"]["status"] == "requested")
+PW.run_chunk(M4, PG4, HF4, log.append, 1e18, now_fn=NOW4)
+RF.shadow_audit(M4, HF4, log.append, now_fn=NOW4)
+check("探查寫回後清單工作已 release", not list(M4.find("CommData", "PolygonTasks", {"kind": "probe"})))
 d = M4.find_one("CommData", "FetchItems", {"symbol": "PLN"})
 pp = d.get("poly_probe") or {}
 check("方案限定直接記 missing、不重試", d["status"] == "missing" and d["reason"] == "plan_restricted" and not d.get("attempts"), d)
@@ -469,11 +490,16 @@ PG5 = FakeGroupedPG()
 a0 = RF.shadow_audit(M5, HF5, log.append, now_fn=NOW)
 check("12-07 主體 shadow_audit：備份還沒抓 → 只核對不需備份的（兩年前／DELISTED）、不等、不打 Polygon",
       a0["audited"] == 2 and PG5.calls == [], a0)
-p5 = RF.run_polygon(M5, PG5, HF5, log.append, 1e18, now_fn=NOW)
-check("Polygon 側只抓不比", p5["fetched"] == 2 and all("audit" not in d for d in M5.find("CommData", "FetchItems", {"job": "J5"})
-                                                    if d["symbol"] in ("AAA", "CCC")), p5)
+RF.request_polygon(M5, log.append, now_fn=NOW)
+tk = {t["_id"]: t for t in M5.find("CommData", "PolygonTasks", {"type": "task"})}
+check("寫進待辦：只近兩年、清單內日期（含未確認的 problem 段）",
+      sorted(tk) == ["grouped|2025-03-03", "grouped|2025-03-04"] and
+      all(t["requesters"] == ["repair:J5"] and t["priority"] == 2 for t in tk.values()), sorted(tk))
+check("寫待辦不碰 audit", all("audit" not in d for d in M5.find("CommData", "FetchItems", {"job": "J5"})
+                              if d["symbol"] in ("AAA", "CCC")))
+w5 = PW.run_chunk(M5, PG5, HF5, log.append, 1e18, now_fn=NOW)
+check("工人照清單抓兩天", w5["done"] == 2 and sorted(PG5.calls) == ["2025-03-03", "2025-03-04"], (w5, PG5.calls))
 out = RF.shadow_audit(M5, HF5, log.append, now_fn=NOW)
-check("備份線只抓近兩年、清單內日期（含未確認的 problem 段）", sorted(PG5.calls) == ["2025-03-03", "2025-03-04"], PG5.calls)
 it5 = {(d["stage"], d["symbol"]): d for d in M5.find("CommData", "FetchItems", {"job": "J5"})}
 a1 = it5[("control", "AAA")]["audit"]
 check("核對：AAA 吻合、只比近兩年那天", a1["status"] == "match" and a1["n"] == 1, a1)
@@ -482,25 +508,33 @@ check("核對：只有兩年前日期 → out_of_range", it5[("control", "OLD")]
 check("核對：DELISTED → out_of_range（不抓）", it5[("control", "XX-DELISTED")]["audit"]["status"] == "out_of_range")
 check("problem 段 TD 還沒抓 → 不核對", "audit" not in it5[("problem", "AAA")])
 check("audit 不放價格", not any(k in json.dumps(a1) for k in ('"open"', '"close"', '10.5')), a1)
-fs = sorted(p for p in HF5.files if p.startswith(RF.SHADOW_PREFIX))
-check("全部核對完的日期刪臨時檔、未完成的保留", fs == [RF.SHADOW_PREFIX + "/J5/1day/2025-03-04.parquet"], fs)
-sdf = pd.read_parquet(io.BytesIO(HF5.files[fs[0]]))
-check("臨時檔只留該日清單內代號（03-04 只有 problem 段的 AAA）", sorted(sdf.symbol) == ["AAA"], list(sdf.symbol))
 check("核對列進統計（2 筆）", len(out["cmp_rows"]) == 2 and out["audited"] == 2, out["audited"])
-sh5 = M5.find_one("CommData", "FetchJobs", {"_id": "J5"})["shadow"]["1day"]
-check("Mongo 記哪些日期抓過／清過（欄位級更新）", sh5["dates_done"] == ["2025-03-04"] and sh5["dates_cleaned"] == ["2025-03-03"], sh5)
-check("再跑 Polygon 側：抓過／清過的日期不重抓", RF.run_polygon(M5, PG5, HF5, log.append, 1e18, now_fn=NOW)["fetched"] == 0)
+left = sorted(t["_id"] for t in M5.find("CommData", "PolygonTasks", {"type": "task"}))
+check("本需求都核對完的日期 release（沒人要就刪工作）、未完成的保留", left == ["grouped|2025-03-04"], left)
+refs = sorted(p for p in HF5.files if p.startswith(PW.GROUPED_REF))
+check("全市場參考檔留著（每日認證也用）", refs == [PW.GROUPED_REF + "/2025-03-03.parquet",
+                                              PW.GROUPED_REF + "/2025-03-04.parquet"], refs)
+check("不再寫補抓站臨時檔", not any(p.startswith(RF.SHADOW_PREFIX) for p in HF5.files))
+check("清單不放價格", "10.5" not in json.dumps(list(M5.find("CommData", "PolygonTasks", {})), default=str))
+RF.request_polygon(M5, log.append, now_fn=NOW)
+PW.run_chunk(M5, PG5, HF5, log.append, 1e18, now_fn=NOW)
+check("再跑：做過的不重抓、核對完的不再要", sorted(PG5.calls) == ["2025-03-03", "2025-03-04"], PG5.calls)
 st_before = M5.find_one("CommData", "FetchJobs", {"_id": "J5"})["status"]
 M7 = copy.deepcopy(M5)
-M7.update_one("CommData", "FetchJobs", {"_id": "J5"}, {"$set": {"shadow.1day.dates_done": []}})
-o7 = RF.run_polygon(M7, FakeGroupedPG(bad={"2025-03-04"}), FakeHF(), log.append, 1e18, now_fn=NOW)
-f7 = M7.find_one("CommData", "FetchJobs", {"_id": "J5"})["shadow"]["1day"]["dates_failed"]
-check("Polygon 失敗只記次數、不影響需求狀態", f7.get("2025-03-04") == 1 and
+M7.delete_one("CommData", "PolygonTasks", {"_id": "grouped|2025-03-04"})
+RF.request_polygon(M7, log.append, now_fn=NOW)
+for _ in range(PW.MAX_ATTEMPTS):
+    PW.run_chunk(M7, FakeGroupedPG(bad={"2025-03-04"}), FakeHF(), log.append, 1e18, now_fn=NOW)
+f7 = PW.get(M7, "grouped|2025-03-04")
+check("Polygon 失敗只記在清單、不影響需求狀態", f7["status"] == "failed" and f7["attempts"] == PW.MAX_ATTEMPTS and
       M7.find_one("CommData", "FetchJobs", {"_id": "J5"})["status"] == st_before, f7)
-check("沒有 Polygon 鑰匙 → Polygon 側不跑", RF.run_polygon(M5, None, HF5, log.append, 1e18)["stopped"] == "no_polygon_key")
-check("時間到 → 不打 Polygon", RF.run_polygon(M7, FakeGroupedPG(), FakeHF(), log.append, -1, now_fn=NOW)["stopped"] == "time")
+P7 = FakeGroupedPG()
+M7b = copy.deepcopy(M5)
+M7b.update_one("CommData", "PolygonTasks", {"_id": "grouped|2025-03-04"}, {"$set": {"status": "pending"}})
+PW.run_chunk(M7b, P7, FakeHF(), log.append, -1, now_fn=NOW)
+check("時間到 → 不打 Polygon", P7.calls == [])
 
-# ── 12-07 5 分抽樣：Polygon 側先抓存 dataset、主體讀來比、比完刪 ──
+# ── 12-07 5 分抽樣：寫進待辦 → 工人抓存快取 → 主體讀來比、比完 release（快取一併刪）──
 check("in_sample5 固定（同 id 同結果）", RF.in_sample5("X|s|5min|A") == RF.in_sample5("X|s|5min|A"))
 ids = ["J8|s|5min|S%03d" % k for k in range(400)]
 pct = sum(RF.in_sample5(x) for x in ids) / 4.0
@@ -516,15 +550,20 @@ for _id, sym in ((hit, "AAA"), (miss, "BBB")):
 HF8 = FakeHF()
 RF.run_jobs(M8, FakeTD({"AAA": ["2025-03-03"], "BBB": ["2025-03-03"]}), None, HF8, log.append, False, 0, now_fn=NOW)
 check("主體先跑、備份沒到 → 5 分不比、下次再比", RF.shadow_audit(M8, HF8, log.append, now_fn=NOW)["audited5"] == 0)
-PG8 = FakePG()
-p8 = RF.run_polygon(M8, PG8, HF8, log.append, 1e18, now_fn=NOW)
+RF.request_polygon(M8, log.append, now_fn=NOW)
 d8 = M8.find_one("CommData", "FetchItems", {"_id": hit})
-check("Polygon 側只抓抽中的那筆", PG8.calls == 1 and p8["fetched5"] == 1 and d8["shadow5"]["status"] == "ok"
-      and "shadow5" not in M8.find_one("CommData", "FetchItems", {"_id": miss}), (PG8.calls, d8.get("shadow5")))
+check("只有抽中的那筆寫進待辦", (d8.get("shadow5") or {}).get("task") == "aggs|5min|AAA|2025-03-03|2025-03-03"
+      and "shadow5" not in M8.find_one("CommData", "FetchItems", {"_id": miss}), d8.get("shadow5"))
+check("抓之前比不了（不等）", RF.shadow_audit(M8, HF8, log.append, now_fn=NOW)["audited5"] == 0)
+PG8 = FakePG()
+PW.run_chunk(M8, PG8, HF8, log.append, 1e18, now_fn=NOW)
+check("工人抓一次、存快取", PG8.calls == 1 and any(p.startswith(PW.CACHE + "/5min/") for p in HF8.files), PG8.calls)
 o8 = RF.shadow_audit(M8, HF8, log.append, now_fn=NOW)
 d8 = M8.find_one("CommData", "FetchItems", {"_id": hit})
-check("主體讀備份比對（09:30 一根）", o8["audited5"] == 1 and len(o8["cmp_rows"]) == 1 and d8["cmp5"]["n"] == 1, o8)
-check("比完刪 5 分臨時檔", not any("/5min/" in p for p in HF8.files))
+check("主體讀備份比對（09:30 一根）", o8["audited5"] == 1 and len(o8["cmp_rows"]) == 1 and d8["cmp5"]["n"] == 1
+      and d8["cmp5"]["status"] == "done", o8)
+check("比完 release：快取檔、清單工作都刪", not any("/5min/" in p for p in HF8.files) and
+      not list(M8.find("CommData", "PolygonTasks", {})))
 check("比過不重比", RF.shadow_audit(M8, HF8, log.append, now_fn=NOW)["audited5"] == 0)
 check("日線不再做 5% 抽樣", RF.poly_compare(FakePG(), {"interval": "1day", "symbol": "A"}, [{"date": "2026-01-02"}],
                                        dt.date(2026, 1, 5), random.Random(0)) == [])
