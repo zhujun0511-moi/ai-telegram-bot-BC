@@ -1,0 +1,69 @@
+name: Repair Polygon (補抓站 Polygon 備份)
+
+# 2026-12-07 新增（Jun「照範圍做並 push」：Polygon 鑰匙同組排隊；補抓站的 Polygon 工作拆出來單獨一個 workflow 進這一組）。
+# 只抓不比：讀 CommData.FetchJobs／FetchItems（同補抓站那份需求清單），抓
+#   1) 日線備份 _repair/shadow/polygon/<job>/1day/<日>.parquet
+#   2) 5 分固定抽樣備份 _repair/shadow/polygon/<job>/5min/<item>.parquet（FetchItems.shadow5）
+#   3) TD 方案限定項目的 poly_probe（只記數量）
+# 比對留在補抓站主體 repair_fetch.yml（讀 dataset，備份沒到就下次再比）。Polygon 只做比對／備份，不交付。
+# 登記：MongoDB_Standard_v3「2026-12-07 新增登記」。公開 repo：日誌只印數量，不印代號、不印價格。
+# 時間：美東每天 11:17（避開整點／:30／:05；此時夜段認證、上市事件、工單預審都已跑完）。輪到才跑（polygon-key 排隊）。
+on:
+  schedule:
+    - cron: "17 11 * * *"
+      timezone: "America/New_York"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1＝只看有幾張進行中需求，不打外部、不寫"
+        required: false
+        default: "0"
+      budget_min:
+        description: "本次時間上限（分鐘）"
+        required: false
+        default: "240"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repair-polygon
+  cancel-in-progress: false
+
+jobs:
+  polygon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 270
+    concurrency:            # 2026-12-07 POLYGON_KEY 同組排隊：同一時間只有一個工作用鑰匙
+      group: polygon-key
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pymongo requests pytz huggingface_hub pandas pyarrow
+
+      - name: Offline tests
+        run: python tests/test_repair_fetch.py
+
+      - name: Run
+        env:
+          MONGO_URI:        ${{ secrets.MONGO_URI }}
+          HF_TOKEN:         ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
+          POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
+          PYTHONUNBUFFERED: "1"
+          IN_DRY:           ${{ github.event.inputs.dry_run }}
+          IN_BUDGET:        ${{ github.event.inputs.budget_min }}
+        run: |
+          if ! [[ "${IN_BUDGET:-240}" =~ ^[0-9]{1,3}$ ]]; then echo "budget_min 要是數字"; exit 1; fi
+          ARGS="polygon --budget-min ${IN_BUDGET:-240}"
+          if [ "$IN_DRY" = "1" ]; then ARGS="$ARGS --dry-run"; fi
+          python repair_fetch.py $ARGS

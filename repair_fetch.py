@@ -17,6 +17,9 @@ repair_fetch.py — 補抓站：常備的外部源補抓機制（2026-12-02，Ju
   4. 寫出順序：先把數據 commit 到 dataset，**之後**才更新 FetchItems 狀態（中途斷掉頂多重抓，不會有「狀態 ok 但沒數據」）。
   5. Polygon 伴隨比對（Jun 12-02）：TD 抓到的近兩年項目隨機抽 POLY_SAMPLE，同範圍抓 Polygon 比開高低收量，
      逐筆寫 _repair/poly_vs_td/rows/，累計寫 summary.json；Polygon 只比對、不交付。
+     ➕ 2026-12-07 Jun「照範圍做並 push」（Polygon 鑰匙同組排隊 polygon-key）：**run 不再打 Polygon**。
+     Polygon 只由新指令 `polygon`（repair_polygon.yml，進 polygon-key 排隊）抓：日線備份、5 分抽樣備份（固定抽樣
+     in_sample5）、TD 方案限定項目的 poly_probe。比對留在 run，改讀 dataset 上的備份；備份還沒到就下次再比，不等。
 本機（數據中心窗口）指令：status、queue <job>（Jun 確認後）、close <job>（提出方收妥後刪 FetchJobs／FetchItems）。
 公開 repo：日誌只印數量，不印代號、不印價格。Python 3.9 相容。
 """
@@ -44,7 +47,8 @@ USAGE_RETRY_S = 65           # 查用量失敗：等這麼久再查一次；仍�
 TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）
 SPAN_DAYS = {"1day": 6000, "5min": 84}   # 一次請求的日曆天上限（5000 根以內）
 MONGO_CAP_MB = 400
-POLY_SAMPLE = 0.05
+POLY_SAMPLE = 0.05           # 12-07 起由 SHADOW5_PCT 固定抽樣取代（保留常數供舊說明對照）
+SHADOW5_PCT = 5              # 12-07：FetchItems._id 的 sha1 取模 100 < 5 → 5 分抽樣（兩側算出同一批）
 POLY_DAYS = 730
 FLUSH_ITEMS = 150
 MAX_ATTEMPTS = 3             # TD 回非「查無資料」錯誤時，最多跑幾晚
@@ -55,6 +59,7 @@ SHADOW_PREFIX = "_repair/shadow/polygon"
 PG_SHADOW_PAUSE = 30.0       # Polygon 免費 5 次／分鐘，我們只用每 30 秒 1 次
 SHADOW_MAX_FAIL = 3          # 同一日期失敗幾次就不再試（例：超出兩年）
 # 同倉庫用 Polygon 的 workflow：有在跑／排隊就讓路（下次續）
+# 12-07 起不再使用（改由 workflow 層 polygon-key 同組排隊保證同時只有一個在用鑰匙）；保留供對照
 PG_GUARD = ("raw_writer_daily.yml", "bc_tickets.yml", "bc_verify_weekend.yml", "catalog_roster.yml", "catalog_rules.yml",
             "change_table_fetch.yml", "dataset_health_weekly.yml", "listing_events.yml", "sector_history.yml",
             "probe_splits.yml", "probe_dividends.yml")
@@ -581,7 +586,8 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                 else:
                     st, rows, c = fetch_item(td, it, log)
                     if st is not None and st.get("reason") == "plan_restricted":
-                        st["poly_probe"] = poly_probe(pg, it, now_fn().date())
+                        st["poly_probe"] = (poly_probe(pg, it, now_fn().date()) if pg is not None
+                                            else {"status": "pending", "at": now_iso()})   # 12-07：由 polygon 指令補問
                 budget.spent(c)
                 if st is None and budget.switch():        # 12-03：這把當日用盡 → 換下一把重抓這筆
                     if budget.ok():
@@ -726,6 +732,25 @@ def audit_item(item, td_rows, shadow, cut, today):
                 vol_ratio_med=_q(vr, 0.5), shadow_dates=len({x["date"] for x in rows})), rows
 
 
+def in_sample5(item_id):
+    """12-07：固定抽樣（不是每次隨機）——Polygon 側抓、主體比的是同一批。"""
+    return int(hashlib.sha1(str(item_id).encode("utf-8")).hexdigest(), 16) % 100 < SHADOW5_PCT
+
+
+def sample5_symbol(item):
+    sym = fetch_symbol(item)
+    if not sym or "." in sym or "/" in sym or item.get("interval") != "5min":
+        return None
+    return sym
+
+
+def shadow5_path(job_id, item_id):
+    return "%s/%s/5min/%s.parquet" % (SHADOW_PREFIX, job_id, str(item_id).replace("|", "_").replace("/", "_"))
+
+
+SHADOW5_COLS = ["symbol", "date", "timestamp", "open", "high", "low", "close", "volume"]
+
+
 def _read_parquet_rows(hf, path, cache):
     if path not in cache:
         import pandas as pd
@@ -734,51 +759,117 @@ def _read_parquet_rows(hf, path, cache):
     return cache[path]
 
 
-def run_shadow(mongo, pg, hf, busy, log, deadline, now_fn=None):
-    """Polygon 備份線：抓近兩年日期的全市場單日（只留清單代號）→ 臨時檔；TD 抓完的項目逐筆核對 → audit；
-    某日期全部核對完就刪該臨時檔。任何錯誤只記錄、跳過，不動 TD 線與需求狀態。回 {fetched, audited, cleaned, stopped, cmp_rows}。"""
+def _active_jobs(mongo):
+    # 12-07：含 done——TD 全部抓完的需求在 close 之前仍要補備份、比對、清臨時檔（舊 run_shadow 漏了剛完成的需求）
+    return list(mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack", "done"]}}))
+
+
+def _shadow_state(job):
+    sh = ((job.get("shadow") or {}).get("1day") or {})
+    return set(sh.get("dates_done") or []), dict(sh.get("dates_failed") or {}), set(sh.get("dates_cleaned") or [])
+
+
+def run_polygon(mongo, pg, hf, log, deadline, now_fn=None):
+    """12-07 Polygon 側（repair_polygon.yml，polygon-key 排隊內才跑）：只抓不比。
+    1) 日線備份：近兩年日期的全市場單日（只留清單代號）→ _repair/shadow/polygon/<job>/1day/<日>.parquet；
+    2) 5 分抽樣備份：in_sample5 的近兩年 5 分項目 → .../5min/<item>.parquet，FetchItems.shadow5；
+    3) TD 方案限定項目 poly_probe.status=pending → 補問 Polygon（只記數量）。
+    任何錯誤只記錄、跳過，不動 TD 線與需求狀態。回 {fetched, fetched5, probed, stopped}。"""
     now_fn = now_fn or (lambda: dt.datetime.now(ET))
     today = now_fn().date()
     cut = (today - dt.timedelta(days=POLY_DAYS)).isoformat()
-    out = {"fetched": 0, "audited": 0, "cleaned": 0, "stopped": "", "cmp_rows": []}
+    out = {"fetched": 0, "fetched5": 0, "probed": 0, "stopped": ""}
     if pg is None:
         out["stopped"] = "no_polygon_key"
         return out
-    for job in mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}):
-        items = list(mongo.find(DB, ITEMS, {"job": job["_id"], "interval": "1day"},
-                                {"symbol": 1, "td_symbol": 1, "dates": 1, "status": 1, "audit": 1, "interval": 1,
-                                 "asset": 1, "result_file": 1, "stage": 1}))
-        sh = ((job.get("shadow") or {}).get("1day") or {})
-        done, failed, cleaned = set(sh.get("dates_done") or []), dict(sh.get("dates_failed") or {}), set(sh.get("dates_cleaned") or [])
+    for job in _active_jobs(mongo):
+        if out["stopped"]:
+            break
+        jid = job["_id"]
+        items = list(mongo.find(DB, ITEMS, {"job": jid, "interval": "1day"},
+                                {"symbol": 1, "td_symbol": 1, "dates": 1, "interval": 1}))
+        done, failed, cleaned = _shadow_state(job)
         plan = shadow_plan(items, done | cleaned, failed, cut)
         for day in sorted(plan):
             if time.monotonic() > deadline:
                 out["stopped"] = "time"
                 break
-            b = busy()
-            if b:
-                out["stopped"] = "yield"
-                log("[補抓站] Polygon 備份線讓路（有用 Polygon 的工作在跑），下次續")
-                break
             j = pg.grouped_raw(day)
             if j is None:
                 failed[day] = failed.get(day, 0) + 1
-            else:
-                rows = parse_grouped(j.get("results"), plan[day], day)
-                hf.add("%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, job["_id"], day), to_parquet_cols(rows, SHADOW_COLS))
-                hf.flush("repair_dry_run", "shadow %s %s %d 列" % (job["_id"], day, len(rows)))
-                done.add(day)
-                out["fetched"] += 1
-            mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"shadow.1day": {
-                "dates_done": sorted(done), "dates_failed": failed, "dates_cleaned": sorted(cleaned), "last_run": now_iso()}}})
-        # 核對：TD 已抓完（不是 pending）、還沒核對、近兩年日期的備份都到齊（或確定抓不到）
-        avail = done
+                mongo.update_one(DB, JOBS, {"_id": jid}, {"$set": {"shadow.1day.dates_failed." + day: failed[day],
+                                                                    "shadow.1day.last_run": now_iso()}})
+                continue
+            rows = parse_grouped(j.get("results"), plan[day], day)
+            hf.add("%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, jid, day), to_parquet_cols(rows, SHADOW_COLS))
+            hf.flush("repair_dry_run", "shadow %s %s %d 列" % (jid, day, len(rows)))
+            mongo.update_one(DB, JOBS, {"_id": jid}, {"$addToSet": {"shadow.1day.dates_done": day},
+                                                      "$set": {"shadow.1day.last_run": now_iso()}})
+            out["fetched"] += 1
+        if out["stopped"]:
+            break
+        # 5 分抽樣備份
+        for it in mongo.find(DB, ITEMS, {"job": jid, "interval": "5min"},
+                             {"symbol": 1, "td_symbol": 1, "dates": 1, "interval": 1, "shadow5": 1}):
+            if not in_sample5(it["_id"]):
+                continue
+            sh5 = it.get("shadow5") or {}
+            if sh5.get("status") in ("ok", "empty", "skipped") or sh5.get("attempts", 0) >= SHADOW_MAX_FAIL:
+                continue
+            sym = sample5_symbol(it)
+            want = sorted({str(x)[:10] for x in it.get("dates") or [] if str(x)[:10] >= cut})
+            if not sym or not want:
+                mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"shadow5": {"status": "skipped", "n": 0,
+                                                                                       "at": now_iso()}}})
+                continue
+            if time.monotonic() > deadline:
+                out["stopped"] = "time"
+                break
+            j = pg.aggs_raw(sym, 5, "minute", want[0], want[-1])
+            if j is None:
+                mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"shadow5": {
+                    "status": "error", "n": 0, "attempts": sh5.get("attempts", 0) + 1, "at": now_iso()}}})
+                continue
+            pm = parse_pg("5min", j.get("results"), want)
+            rows = [dict(symbol=it["symbol"], date=k[0], timestamp=k[1], **v) for k, v in sorted(pm.items())]
+            st = {"status": "ok" if rows else "empty", "n": len(rows), "at": now_iso()}
+            if rows:
+                f = shadow5_path(jid, it["_id"])
+                hf.add(f, to_parquet_cols(rows, SHADOW5_COLS))
+                hf.flush("repair_dry_run", "shadow5 %s %d 列" % (jid, len(rows)))
+                st["file"] = f
+            mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"shadow5": st}})
+            out["fetched5"] += 1
+    # TD 方案限定 → 補問 Polygon（不限需求狀態：項目全是方案限定的需求可能已 done）
+    for it in mongo.find(DB, ITEMS, {"poly_probe.status": "pending"},
+                         {"symbol": 1, "td_symbol": 1, "dates": 1, "interval": 1}):
+        if out["stopped"] or time.monotonic() > deadline:
+            out["stopped"] = out["stopped"] or "time"
+            break
+        mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"poly_probe": poly_probe(pg, it, today)}})
+        out["probed"] += 1
+    return out
+
+
+def shadow_audit(mongo, hf, log, now_fn=None):
+    """12-07 主體（run，不打 Polygon）：讀 dataset 上 Polygon 已抓好的備份做核對；備份還沒到就下次再比。
+    日線：TD 已抓完、還沒核對、近兩年日期的備份都到齊（或確定抓不到）→ audit；某日期全部核對完刪臨時檔。
+    5 分：in_sample5、shadow5 已到、TD 已抓完、還沒比 → 逐根比，寫 cmp5，刪臨時檔。回 {audited, audited5, cleaned, cmp_rows}。"""
+    now_fn = now_fn or (lambda: dt.datetime.now(ET))
+    today = now_fn().date()
+    cut = (today - dt.timedelta(days=POLY_DAYS)).isoformat()
+    out = {"audited": 0, "audited5": 0, "cleaned": 0, "cmp_rows": []}
+    for job in _active_jobs(mongo):
+        jid = job["_id"]
+        items = list(mongo.find(DB, ITEMS, {"job": jid, "interval": "1day"},
+                                {"symbol": 1, "td_symbol": 1, "dates": 1, "status": 1, "audit": 1, "interval": 1,
+                                 "asset": 1, "result_file": 1, "stage": 1}))
+        done, failed, cleaned = _shadow_state(job)
         shadow, cache = {}, {}
-        for d in sorted(avail):
-            p = "%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, job["_id"], d)
-            for r in _read_parquet_rows(hf, p, cache):
+        for d in sorted(done):
+            for r in _read_parquet_rows(hf, "%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, jid, d), cache):
                 shadow[(r["symbol"], r["date"])] = r
-        settled = avail | {d for d, n in failed.items() if n >= SHADOW_MAX_FAIL} | cleaned
+        settled = done | {d for d, n in failed.items() if n >= SHADOW_MAX_FAIL} | cleaned
         for it in items:
             if it.get("status") == "pending" or it.get("audit"):
                 continue
@@ -793,21 +884,37 @@ def run_shadow(mongo, pg, hf, busy, log, deadline, now_fn=None):
             it["audit"] = a
             out["audited"] += 1
             out["cmp_rows"] += rows
-        # 清除：某日期在本需求裡所有相關項目都已核對 → 刪該臨時檔
         n_clean = 0
         for d in sorted(done):
             if all(it.get("audit") for it in items if d in shadow_dates(it, cut)):
-                hf.delete("%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, job["_id"], d))
-                done.discard(d)
-                cleaned.add(d)
+                hf.delete("%s/%s/1day/%s.parquet" % (SHADOW_PREFIX, jid, d))
+                mongo.update_one(DB, JOBS, {"_id": jid}, {"$pull": {"shadow.1day.dates_done": d},
+                                                          "$addToSet": {"shadow.1day.dates_cleaned": d}})
                 n_clean += 1
-        out["cleaned"] += n_clean
-        if n_clean:
-            hf.flush("repair_dry_run", "shadow 清除 %s %d 個日期" % (job["_id"], n_clean))
-            mongo.update_one(DB, JOBS, {"_id": job["_id"]}, {"$set": {"shadow.1day": {
-                "dates_done": sorted(done), "dates_failed": failed, "dates_cleaned": sorted(cleaned), "last_run": now_iso()}}})
-        if out["stopped"]:
-            break
+        # 5 分抽樣比對
+        n5 = 0
+        for it in mongo.find(DB, ITEMS, {"job": jid, "interval": "5min", "shadow5.status": "ok"},
+                             {"symbol": 1, "interval": 1, "asset": 1, "status": 1, "result_file": 1, "shadow5": 1,
+                              "cmp5": 1}):
+            if it.get("cmp5") or it.get("status") == "pending":
+                continue
+            f = (it.get("shadow5") or {}).get("file")
+            pm = {(r["date"], r["timestamp"]): r for r in _read_parquet_rows(hf, f, cache)} if f else {}
+            td_rows = []
+            if it.get("result_file"):
+                td_rows = [r for r in _read_parquet_rows(hf, it["result_file"], cache)
+                           if r.get("symbol") == it["symbol"] and r.get("interval", "5min") == "5min"]
+            rows = compare_rows(it, td_rows, pm, today.isoformat())
+            mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"cmp5": {"status": "done" if rows else "no_overlap",
+                                                                                 "n": len(rows), "at": now_iso()}}})
+            if f:
+                hf.delete(f)
+                n5 += 1
+            out["audited5"] += 1
+            out["cmp_rows"] += rows
+        out["cleaned"] += n_clean + n5
+        if n_clean or n5:
+            hf.flush("repair_dry_run", "shadow 清除 %s 日線 %d 個日期、5 分 %d 檔" % (jid, n_clean, n5))
     return out
 
 
@@ -824,7 +931,6 @@ def cmd_run(a):
     from courier import keys
     from courier import mongo
     from courier.dataset import RawHF, update_data_map
-    from courier.polygon import RawPolygon, has_key as pg_has_key
     from courier.twelvedata import RepairTD
     mongo.configure(strict=True, serverSelectionTimeoutMS=20000)
     if not a.dry_run:
@@ -851,17 +957,13 @@ def cmd_run(a):
         return 0
     repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
     hf = RawHF(write=True, repo=repo, written_by="BC repair_fetch")
-    pg = RawPolygon(log) if pg_has_key() else None
-    if pg is not None:
-        pg.PG_PAUSE = PG_SHADOW_PAUSE          # 安全第一：Polygon 每 30 秒最多 1 次
-    t0 = time.monotonic()
-    s = run_jobs(mongo, td, pg, hf, log, False, budget_s)
-    from courier import github as GH
-    sh = run_shadow(mongo, pg, hf, lambda: GH.busy_workflow(PG_GUARD), log, t0 + budget_s)
+    # 12-07：run 不打 Polygon（Polygon 只由 repair_polygon.yml 在 polygon-key 排隊內抓）；比對讀 dataset 上的備份
+    s = run_jobs(mongo, td, None, hf, log, False, budget_s)
+    sh = shadow_audit(mongo, hf, log)
     if sh["cmp_rows"]:
         write_poly(hf, sh["cmp_rows"], dt.datetime.now(ET).date().isoformat(), log)
-    log("[補抓站] Polygon 備份線：抓 %d 個日期、核對 %d 筆、清除 %d 個臨時檔%s" % (
-        sh["fetched"], sh["audited"], sh["cleaned"], ("｜" + sh["stopped"]) if sh["stopped"] else ""))
+    log("[補抓站] Polygon 備份比對：日線核對 %d 筆、5 分比對 %d 筆、清除 %d 個臨時檔（備份沒到的下次再比）" % (
+        sh["audited"], sh["audited5"], sh["cleaned"]))
     if s["items"]:
         update_data_map(repo, "repair", MAP_DESCRIPTOR, WRITTEN_BY,
                         note="%d 張需求、%d 筆、%d credits" % (s["jobs"], s["items"], s["credits"]))
@@ -869,6 +971,34 @@ def cmd_run(a):
     log("[補抓站] 完成：%d 張需求、%d 筆（ok %d／partial %d／missing %d）、%d credits%s" % (
         s["jobs"], s["items"], s["ok"], s["partial"], s["missing"], s["credits"],
         ("｜停止原因 " + s["stopped"]) if s["stopped"] else ""))
+    return 0
+
+
+def cmd_polygon(a):
+    """12-07：Polygon 側（repair_polygon.yml；polygon-key 排隊輪到才跑）——只抓不比。"""
+    from courier import keys
+    from courier import mongo
+    from courier.dataset import RawHF
+    from courier.polygon import RawPolygon, has_key as pg_has_key
+    mongo.configure(strict=True, serverSelectionTimeoutMS=20000)
+    log = print
+    if not pg_has_key():
+        log("[補抓站 Polygon] ⚠️ 沒有 POLYGON_KEY，不跑")
+        mongo.close_all()
+        return 0
+    if a.dry_run:
+        n = len(_active_jobs(mongo))
+        log("[補抓站 Polygon] 試跑：進行中需求 %d 張（不打外部、不寫）" % n)
+        mongo.close_all()
+        return 0
+    repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
+    hf = RawHF(write=True, repo=repo, written_by="BC repair_fetch polygon")
+    pg = RawPolygon(log)
+    pg.PG_PAUSE = PG_SHADOW_PAUSE          # 沿用 12-02「安全第一」每 30 秒 1 次
+    out = run_polygon(mongo, pg, hf, log, time.monotonic() + a.budget_min * 60)
+    mongo.close_all()
+    log("[補抓站 Polygon] 日線備份 %d 個日期、5 分抽樣 %d 筆、方案限定補問 %d 筆%s" % (
+        out["fetched"], out["fetched5"], out["probed"], ("｜停止原因 " + out["stopped"]) if out["stopped"] else ""))
     return 0
 
 
@@ -930,6 +1060,9 @@ def main():
     r = sp.add_parser("run")
     r.add_argument("--dry-run", action="store_true")
     r.add_argument("--budget-min", type=int, default=300)
+    pp = sp.add_parser("polygon")
+    pp.add_argument("--dry-run", action="store_true")
+    pp.add_argument("--budget-min", type=int, default=240)
     s = sp.add_parser("status")
     s.add_argument("job", nargs="?", default="")
     q = sp.add_parser("queue")
@@ -937,7 +1070,7 @@ def main():
     c = sp.add_parser("close")
     c.add_argument("job")
     a = ap.parse_args()
-    fn = {"run": cmd_run, "status": cmd_status, "queue": cmd_queue, "close": cmd_close}.get(a.cmd)
+    fn = {"run": cmd_run, "polygon": cmd_polygon, "status": cmd_status, "queue": cmd_queue, "close": cmd_close}.get(a.cmd)
     if not fn:
         ap.print_help()
         return 2

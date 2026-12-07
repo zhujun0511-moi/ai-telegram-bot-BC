@@ -136,20 +136,37 @@ def find_run(repo, wf, alias, since_utc, find_run_s, log):
     return None
 
 
-def wait_run(repo, run_id, alias, limit_min, poll_s, log):
-    """等 run 結束，回 conclusion（success/failure/cancelled/timed_out…；逾時回 chain_timeout）。"""
+def _run_started(repo, run_id, token):
+    """2026-12-07：job 真正開始執行了沒（job 層 concurrency 排隊時，run 是 in_progress 但 job 還在等）。"""
+    r = requests.get(f"{GH_API}/repos/{repo}/actions/runs/{run_id}/jobs", headers=_hdr(token), timeout=20)
+    return any(x.get("status") in ("in_progress", "completed") and x.get("started_at")
+               for x in (r.json().get("jobs") or []))
+
+
+def wait_run(repo, run_id, alias, limit_min, poll_s, log, queue_limit_min=0, now=time.time, sleep=time.sleep):
+    """等 run 結束，回 conclusion（success/failure/cancelled/timed_out…；逾時回 chain_timeout）。
+    2026-12-07 Jun「照範圍做並 push」（POLYGON_KEY 同組排隊 polygon-key）：limit_min 從 job 真正開始執行才計時；
+    開始前（排隊中）最多等 queue_limit_min＋limit_min 分鐘。queue_limit_min=0 ≈ 舊行為。"""
     token = chain_token(alias)
-    end = time.time() + limit_min * 60
-    while time.time() < end:
+    t0, started = now(), None
+    while True:
+        t = now()
+        if started is None and t - t0 > (queue_limit_min + limit_min) * 60:
+            return "chain_timeout"
+        if started is not None and t - started > limit_min * 60:
+            return "chain_timeout"
         try:
             r = requests.get(f"{GH_API}/repos/{repo}/actions/runs/{run_id}", headers=_hdr(token), timeout=20)
             j = r.json()
             if j.get("status") == "completed":
                 return j.get("conclusion") or "unknown"
+            if started is None and _run_started(repo, run_id, token):
+                started = now()
+                if t - t0 > 60:
+                    log(f"排隊 {round((t - t0) / 60)} 分後開始執行")
         except Exception as e:
             log(f"查狀態失敗（重試）：{type(e).__name__}")
-        time.sleep(poll_s)
-    return "chain_timeout"
+        sleep(poll_s)
 
 
 def dispatch_chain_step(wf, alias, repo, inputs, ref="main"):

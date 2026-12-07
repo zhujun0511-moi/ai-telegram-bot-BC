@@ -20,6 +20,10 @@ jobs:
   health:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:            # 2026-12-07 POLYGON_KEY 同組排隊（Jun「照範圍做並 push」）：同一時間只有一個工作用鑰匙，其餘先來先跑
+      group: polygon-key
+      queue: max
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4

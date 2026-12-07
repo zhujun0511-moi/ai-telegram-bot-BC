@@ -37,6 +37,7 @@ from courier import github as GH
 
 ET = pytz.timezone("US/Eastern")
 POLL_S = 30
+QUEUE_LIMIT_MIN = 60     # 2026-12-07 polygon-key 同組排隊：步驟排隊最多再等這麼久（步驟時限從真正開始執行才計時）
 FIND_RUN_S = 180                      # dispatch 後最多等幾秒找到對應的 run
 # (名稱, 倉庫別名, workflow 檔, 正式參數, 試跑參數, 單步上限分鐘)
 STEPS = [
@@ -79,7 +80,7 @@ def find_run(repo, wf, alias, since_utc):
 
 def wait_run(repo, run_id, alias, limit_min):
     """等 run 結束（逐字搬到 courier/github.wait_run）。"""
-    return GH.wait_run(repo, run_id, alias, limit_min, POLL_S, _log)
+    return GH.wait_run(repo, run_id, alias, limit_min, POLL_S, _log, queue_limit_min=QUEUE_LIMIT_MIN)
 
 
 def main():

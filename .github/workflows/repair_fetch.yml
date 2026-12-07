@@ -9,6 +9,8 @@ name: Repair Fetch (補抓站)
 
 # 2026-12-03 Jun 新時間表：由 cron-job.org 每天 UTC 15:00 dispatch（不用 GitHub 排程、夜間鏈不再觸發）；
 # 兩把剩餘額度用光，UTC 23:30 後不開始、不續抓。
+# 2026-12-07 Jun「照範圍做並 push」：本 workflow 不再打 Polygon（不給 POLYGON_KEY）；Polygon 抓取拆到 repair_polygon.yml
+# （polygon-key 同組排隊）。比對仍在這裡做，改讀 dataset 上的 Polygon 備份，沒到就下次再比。
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +25,6 @@ on:
 
 permissions:
   contents: read
-  actions: read        # 2026-12-02 Polygon 備份線：看同倉庫用 Polygon 的工作有沒有在跑（讓路）
 
 concurrency:
   group: repair-fetch
@@ -55,8 +56,6 @@ jobs:
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
           TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
           TWELVE_KEY_2:     ${{ secrets.TWELVE_KEY_2 }}   # 2026-12-03 新時間表：最近交易日 DC 盤後已完成才用（程式判斷）
-          POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
-          GITHUB_TOKEN:     ${{ github.token }}
           PYTHONUNBUFFERED: "1"
           IN_DRY:           ${{ github.event.inputs.dry_run }}
           IN_BUDGET:        ${{ github.event.inputs.budget_min }}
