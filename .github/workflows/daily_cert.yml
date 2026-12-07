@@ -2,13 +2,15 @@ name: Daily Cert (每日上傳認證)
 
 # 2026-12-06 新增（本地 ADR-086；Jun「照範圍做並 push」）：試跑版，只手動觸發；結果寫 _daily_result/_trial/<日>/。
 # 2026-12-06 Jun「12-07 可以真實跑 有問題我們再解決」＋「照範圍做並 push」：加排程，週二～週六美東 00:37＋保底 03:07
-#   （EST＝UTC-5；夏令時會早一小時，屆時再調）；不給日期＝美東昨天；沒交表記 not_yet、已有結果不重跑、Polygon 未就緒不寫。
+#   （Jun 12-06「統一設置為美東時間」：cron 加 timezone America/New_York，不用再隨夏令時改）；不給日期＝美東昨天；沒交表記 not_yet、已有結果不重跑、Polygon 未就緒不寫。
 # 接力鏈、cron-job.org、晚段 /prev 之後再接。登記：MongoDB_Standard_v3「2026-12-06 新增登記（每日上傳與整夜認證）」。
 # 公開 repo：日誌只印數量，不印代號、不印價格。
 on:
   schedule:
-    - cron: "37 5 * * 2-6"   # 美東 00:37（EST）
-    - cron: "7 8 * * 2-6"    # 美東 03:07 保底
+    - cron: "37 0 * * 2-6"   # 美東 00:37（GitHub 2026-03 起支援時區，夏令時自動跟）
+      timezone: "America/New_York"
+    - cron: "7 3 * * 2-6"    # 美東 03:07 保底
+      timezone: "America/New_York"
   workflow_dispatch:
     inputs:
       date:
