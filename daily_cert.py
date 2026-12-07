@@ -77,6 +77,27 @@ def hhmm(ts):
     return "%02d:%02d" % (ts.hour, ts.minute)
 
 
+def et_day(ts):
+    """timestamp（帶時區→轉美東；不帶時區＝視為美東）→ 'YYYY-MM-DD'。"""
+    if getattr(ts, "tzinfo", None) is not None:
+        ts = ts.astimezone(ET)
+    return "%04d-%02d-%02d" % (ts.year, ts.month, ts.day)
+
+
+def h1_mismatch(h1_bars, m15_bars):
+    """本地 h1（Yahoo 60 分）對 15 分合成小時線：兩邊都有的小時逐一比四價（量不比）。回 (比了幾小時, 不符幾小時)。"""
+    syn = to_hours(m15_bars)
+    n = bad = 0
+    for k, b in h1_bars.items():
+        o = syn.get(k)
+        if o is None:
+            continue
+        n += 1
+        if not all(px_eq(b.get(q), o.get(q)) for q in ("open", "high", "low", "close")):
+            bad += 1
+    return n, bad
+
+
 def pg_ticker(sym):
     return sym.replace("-", ".")
 
@@ -257,7 +278,10 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     d, m = up["daily"], up["m15"]
     d = d[d["date"].astype(str).str[:10] == day]
     days = {r["symbol"]: r for r in d.to_dict("records")}
+    # 2026-12-06 Jun「同意 push」A：本地正式交表含兩天（前一交易日重抓版＋當天），15 分先按美東日期篩出當天
     m = m.copy()
+    ts = list(pd.to_datetime(m["timestamp"]))
+    m = m[[et_day(t) == day for t in ts]].copy()
     m["k"] = [hhmm(t) for t in pd.to_datetime(m["timestamp"])]
     bars = {}
     for r in m.to_dict("records"):
@@ -403,6 +427,29 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     log("[每日認證] 深查 %d 支；Polygon %d 次、TD %d 次；抽查 %s" % (
         st["deep_done"], st["pg_calls"], st["td_calls"], json.dumps(sample, ensure_ascii=False)))
 
+    # 7. B：本地 h1（Yahoo 原生 60 分，不是 15 分合成）對 15 分合成小時線；已認證但不符 → 1 小時層改查證中
+    h1 = up.get("h1")
+    h1b = {}
+    if h1 is not None and len(h1):
+        h1 = h1.copy()
+        hts = list(pd.to_datetime(h1["timestamp"]))
+        h1["k"] = [hhmm(t) for t in hts]
+        h1 = h1[[et_day(t) == day for t in hts]]
+        for r in h1.to_dict("records"):
+            h1b.setdefault(r["symbol"], {})[hour_key(r["k"])] = r
+    st["h1_checked"] = st["h1_mismatch"] = 0
+    for (s, L), v in list(res.items()):
+        if L != "1hour" or v["status"] != "certified" or s not in h1b or s not in bars:
+            continue
+        n, bad = h1_mismatch(h1b[s], bars[s])
+        if n:
+            st["h1_checked"] += 1
+        if bad:
+            st["h1_mismatch"] += 1
+            res[(s, L)] = dict(v, status="investigating", basis="本地 h1 與 15 分合成不符（%d/%d 小時）" % (bad, n),
+                               check="h1_vs_15m")
+    log("[每日認證] h1 核對 %d 支；與 15 分合成不符 %d 支（1 小時層改查證中）" % (st["h1_checked"], st["h1_mismatch"]))
+
     rows = []
     for (s, L), v in sorted(res.items()):
         rows.append(dict(symbol=s, date=day, layer=L, timestamp="", status=v["status"], basis=v["basis"],
@@ -488,6 +535,7 @@ def main():
            "in_list_suspects": out["in_list_suspects"], "corrected_bars": out["corrected_bars"],
            "polygon_calls": out["stats"]["pg_calls"], "td_calls": out["stats"]["td_calls"],
            "deep_done": out["stats"]["deep_done"], "td_sample": out["sample"],
+           "h1_checked": out["stats"].get("h1_checked"), "h1_mismatch": out["stats"].get("h1_mismatch"),
            "rules": "修正值兩家以上一致才給（basis 寫來源）；只有 Polygon 一家只給判定；量只判定不修正（試跑版）",
            "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest()}}
     hf.add(base + "/result.parquet", rb)

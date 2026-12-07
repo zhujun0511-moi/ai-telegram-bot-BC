@@ -189,4 +189,30 @@ bad = dict(files)
 bad["%s/%s/daily.parquet" % (C.UP, D)] = pq(daily.head(1))
 ok(C.run(D, FakeHF(bad), FakePG(), None, set(), lambda *a: None, time.monotonic() + 9, random.Random(1)) is None,
    "sha256 不符不跑")
+# ── A：一份交表兩天（前一日重抓版＋當天）、timestamp 美東帶時區；B：h1 與 15 分合成不符 ──
+ok(C.et_day(pd.Timestamp("2026-12-04 09:30", tz=ET)) == D and C.et_day(pd.Timestamp("2026-12-05 03:00", tz="UTC")) == D
+   and C.et_day(pd.Timestamp("2026-12-04 15:45")) == D, "et_day")
+ok(C.h1_mismatch({"09:30": bar(10, 10.5, 9.5, 10)}, {k: bar(10, 10.5, 9.5, 10) for k in ks[:4]}) == (1, 0)
+   and C.h1_mismatch({"09:30": bar(10, 12, 9.5, 10)}, {k: bar(10, 10.5, 9.5, 10) for k in ks[:4]}) == (1, 1),
+   "h1_mismatch")
+P = "2026-12-03"
+d2 = pd.concat([daily.assign(date=P, close=50), daily], ignore_index=True)
+m2 = m15.copy()
+m2["timestamp"] = pd.to_datetime(m2["timestamp"]).dt.tz_localize(ET)
+old = m2.copy()
+old["timestamp"] = old["timestamp"] - pd.Timedelta(days=1)
+old["high"] = 99.0          # 前一天的 15 分若沒篩掉，會覆蓋當天同時刻、全部判高低超出
+m2 = pd.concat([old, m2], ignore_index=True)
+h2 = m2[(m2.symbol == "GOOD") & (m2.timestamp.dt.day == 4)].head(1).assign(high=12.0)   # GOOD 的 h1 09:30 高對不上
+f2 = {"%s/%s/daily.parquet" % (C.UP, D): pq(d2), "%s/%s/m15.parquet" % (C.UP, D): pq(m2),
+      "%s/%s/h1.parquet" % (C.UP, D): pq(h2)}
+f2["%s/%s/manifest.json" % (C.UP, D)] = json.dumps(
+    {"files": {n.split("/")[-1]: {"sha256": hashlib.sha256(b).hexdigest()} for n, b in f2.items()}}).encode("utf-8")
+o3 = C.run(D, FakeHF(f2), FakePG(), FakeTD(), {"DBAD"}, lambda *a: None, time.monotonic() + 600, random.Random(1))
+r3 = o3["result"]
+g3 = lambda s, L: r3[(r3.symbol == s) & (r3.layer == L) & (r3.timestamp == "")].iloc[0]
+ok(g3("GOOD", "15min").status == "certified" and o3["suspects"] == 3, "兩天交表：只比當天，前一天的 15 分不混入")
+ok(g3("GOOD", "1hour").status == "investigating" and g3("GOOD", "1hour").check == "h1_vs_15m"
+   and o3["stats"]["h1_mismatch"] == 1, "h1 與 15 分合成不符 → 1 小時層查證中")
+ok(out["stats"]["h1_checked"] == 1 and out["stats"]["h1_mismatch"] == 0, "h1 一致不影響")
 print("daily_cert 離線測試 %d 項通過" % N)
