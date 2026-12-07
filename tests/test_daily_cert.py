@@ -144,6 +144,23 @@ class FakeTD:
                        "volume": 90} for k in ks]
 
 
+# Polygon 全市場日線未就緒（取不到／太少）→ not_ready、不寫、不深查
+class EmptyPG(FakePG):
+    def grouped_raw(self, day):
+        self.calls.append("g")
+        return None
+
+
+hf0, pg0 = FakeHF(files), EmptyPG()
+ok(C.run(D, hf0, pg0, None, set(), lambda *a: None, time.monotonic() + 600, random.Random(1)) == {"not_ready": True}
+   and hf0.added == {} and pg0.calls == ["g"], "Polygon 全市場日線取不到 → not_ready、不寫")
+ok(C.run(D, FakeHF(files), FakePG(), None, set(), lambda *a: None, time.monotonic() + 600,
+         random.Random(1)) == {"not_ready": True}, "全市場日線少於 MIN_GROUPED → not_ready")
+C.MIN_GROUPED = 1   # 假資料只有 3 筆
+ok(C.et_yesterday(dt.datetime(2026, 12, 8, 0, 37, tzinfo=ET)) == "2026-12-07"
+   and C.et_yesterday(dt.datetime(2026, 12, 8, 5, 37, tzinfo=dt.timezone.utc)) == "2026-12-07"
+   and C.et_yesterday(dt.datetime(2026, 12, 12, 3, 7, tzinfo=ET)) == "2026-12-11", "美東昨天")
+
 hf, pg, td = FakeHF(files), FakePG(), FakeTD()
 out = C.run(D, hf, pg, td, {"DBAD"}, lambda *a: None, time.monotonic() + 600, random.Random(1))
 r = out["result"]

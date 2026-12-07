@@ -3,7 +3,7 @@
 daily_cert.py — 每日上傳認證（2026-12-06，本地 ADR-086；Jun「照範圍做並 push」：先用 12-04 樣本試跑一次）
 
 登記：MongoDB_Standard_v3「2026-12-06 新增登記（每日上傳與整夜認證）」；回覆 Shared `回覆_每日上傳與認證_給本地端_20261206.md`。
-這一版＝**試跑版**：只手動觸發、一次跑完；結果寫 `_daily_result/_trial/<日>/`（不寫正式路徑）；不寫 Mongo；
+這一版＝**試跑版**：手動觸發，或排程（Jun 12-06「12-07 可以真實跑」：週二～週六美東 00:37＋保底 03:07，不給日期＝美東昨天）；結果寫 `_daily_result/_trial/<日>/`（不寫正式路徑）；不寫 Mongo；
 接力鏈、cron-job.org、晚段 /prev 都還沒接。
 
 流程（一個交易日）：
@@ -38,6 +38,7 @@ VOL_TOL = 0.05               # 日線量一致：±5%
 VR_LO, VR_HI = 0.75, 1.0     # 量比正常帶（Yahoo 15 分常少收盤競價量）；帶外按距離算分
 BAR_AGREE = 0.9              # 15 分逐根一致比例門檻
 FULL_BARS = 26
+MIN_GROUPED = 5000           # Polygon 全市場日線少於此筆數＝尚未就緒（全市場約 12,000）→ 不寫，留給下一次排程
 LAYERS = ("1d", "15min", "1hour")
 
 
@@ -283,14 +284,17 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     # 4. Polygon 全市場日線
     g = pg.grouped_raw(day)
     pgd = {}
-    if g is not None:
-        for r in g.get("results") or []:
-            if r.get("T"):
-                pgd[r["T"]] = {"open": r.get("o"), "high": r.get("h"), "low": r.get("l"), "close": r.get("c"),
-                               "volume": r.get("v")}
-        ref = pd.DataFrame([dict(polygon_ticker=k, date=day, **v) for k, v in pgd.items()])
-        hf.add("%s/%s.parquet" % (REF, day), to_parquet(ref))
+    for r in ((g or {}).get("results") or []):
+        if r.get("T"):
+            pgd[r["T"]] = {"open": r.get("o"), "high": r.get("h"), "low": r.get("l"), "close": r.get("c"),
+                           "volume": r.get("v")}
     log("[每日認證] Polygon 全市場日線：%s" % (("%d 筆" % len(pgd)) if g is not None else "取不到"))
+    if len(pgd) < MIN_GROUPED:
+        # 取不到或筆數太少：不當「Polygon 無此代號」處理，整天不寫，留給下一次排程（Jun 12-06 範圍第 5 條）
+        log("[每日認證] ⏳ Polygon 全市場日線尚未就緒（少於 %d 筆）：本次不寫結果" % MIN_GROUPED)
+        return {"not_ready": True}
+    ref = pd.DataFrame([dict(polygon_ticker=k, date=day, **v) for k, v in pgd.items()])
+    hf.add("%s/%s.parquet" % (REF, day), to_parquet(ref))
 
     res, susp = {}, []
     for s in syms:
@@ -419,14 +423,23 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
                 corrected_bars=len(fixes_rows), in_list_suspects=sum(x["in_list"] for x in susp))
 
 
+def et_yesterday(now=None):
+    """美東「昨天」（排程不給日期時用；週一凌晨不會跑，週二～週六凌晨＝前一個平日）。"""
+    now = now or dt.datetime.now(ET)
+    return (now.astimezone(ET).date() - dt.timedelta(days=1)).isoformat()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--date", required=True, help="交易日 YYYY-MM-DD")
+    ap.add_argument("--date", default="", help="交易日 YYYY-MM-DD；不給＝美東昨天（排程）")
     ap.add_argument("--deep-min", type=int, default=120, help="深查時間上限（分鐘）")
     ap.add_argument("--trial", type=int, default=1, help="1＝寫 _daily_result/_trial/（本版只支援 1）")
     ap.add_argument("--dry-run", action="store_true", help="只讀交表、算疑點，不打外部、不寫")
     a = ap.parse_args()
+    a.date = a.date or et_yesterday()
     dt.date.fromisoformat(a.date)
+    log0 = print
+    log0("[每日認證] 交易日 %s" % a.date)
     if a.trial != 1:
         print("[每日認證] 本版只支援試跑（--trial 1）")
         return 1
@@ -441,6 +454,13 @@ def main():
     mongo.close_all()
     in_list = set((cfg[0].get("full_set") if cfg else None) or [])
     log("[每日認證] 清單 %d 支" % len(in_list))
+    base = "%s/_trial/%s" % (RES, a.date)
+    if not hf.read("%s/%s/manifest.json" % (UP, a.date)):
+        log("[每日認證] not_yet：本地尚未交表，本次不做（保底排程會再看）")
+        return 0
+    if not a.dry_run and hf.read(base + "/manifest.json"):
+        log("[每日認證] 當天已有結果，不重跑")
+        return 0
     if a.dry_run:
         up = load_upload(hf, a.date, log)
         log("[每日認證] 試跑：交表%s（不打外部、不寫）" % ("可讀" if up is not None else "讀不到"))
@@ -460,7 +480,8 @@ def main():
     if out is None:
         log("[每日認證] ❌ 交表讀不到或 sha256 不符")
         return 1
-    base = "%s/_trial/%s" % (RES, a.date)
+    if out.get("not_ready"):
+        return 0
     rb, qb = to_parquet(out["result"]), to_parquet(out["queue"])
     man = {"date": a.date, "trial": True, "upload": "ok", "processed_at": now_iso(),
            "minutes": round((time.monotonic() - t0) / 60, 1), "counts": out["counts"], "suspects": out["suspects"],
