@@ -14,8 +14,11 @@ daily_cert.py — 每日上傳認證（2026-12-06，本地 ADR-086；Jun「照�
   5. 深查：疑點排序（清單內 → 價格問題〔日線不符／高低超出〕→ 量異常 → 成交額大到小），逐支抓 Polygon 15 分，
      做到時間上限為止；Polygon 與本地不符者用 TD 當第三家（上限 CERT_TD_CAP，先保留 TD_SAMPLE 給抽查）。
   6. 抽查：隨機 TD_SAMPLE 支已認證者用 TD 核 15 分，估規則錯誤率（只記統計）。
-  7. 寫結果：result.parquet（代號×日×層；修正列帶 timestamp）、queue.parquet（查證中）、manifest.json。
+  7. 寫結果：result.parquet（代號×日×層；被剔除的分時根另列並帶 timestamp）、queue.parquet（查證中）、manifest.json。
 規則（Jun 12-06）：修正值兩家以上一致才給，basis 寫來源；只有 Polygon 一家只給判定。量只做判定、不做修正（試跑版）。
+  ➕ 2026-12-08 Jun「改成只给判定」＋「照范围做」：**只給判定、不提供任何數值**（只用一家 Yahoo，Polygon／TD 只核對）。
+     原「Polygon＋TD 一致 → corrected＋修正值」改為 rejected（剔除＝明確錯誤），不附數值；result 不再有 open～volume 欄。
+     登記：MongoDB_Standard_v3「2026-12-08 變更登記」；說明 `handoff_subsystem_data_conventions.md`。
 公開 repo：日誌只印數量，不印代號、不印價格。Python 3.9 相容。
 """
 import argparse
@@ -40,6 +43,7 @@ BAR_AGREE = 0.9              # 15 分逐根一致比例門檻
 FULL_BARS = 26
 MIN_GROUPED = 5000           # Polygon 全市場日線少於此筆數＝尚未就緒（全市場約 12,000）→ 不寫，留給下一次排程
 LAYERS = ("1d", "15min", "1hour")
+REJ_BASIS = "polygon+td 一致、yahoo 不同"   # 2026-12-08 只給判定：剔除（明確錯誤）的依據文字
 
 
 def now_iso():
@@ -189,32 +193,32 @@ def to_hours(bars):
 
 
 def judge_daily(y, pg, td):
-    """日線三方判定 → (status, basis, 修正值或 None)。pg／td 可為 None（沒有）。"""
+    """日線三方判定 → (status, basis)。pg／td 可為 None（沒有）。2026-12-08 起只給判定、不給數值。"""
     if pg is not None and daily_eq(y, pg):
-        return "certified", "yahoo+polygon", None
+        return "certified", "yahoo+polygon"
     if td is not None:
         if daily_eq(y, td):
-            return "certified", "yahoo+td", None
+            return "certified", "yahoo+td"
         if pg is not None and daily_eq(pg, td):
-            return "corrected", "polygon+td", {k: pg[k] for k in ("open", "high", "low", "close", "volume")}
+            return "rejected", REJ_BASIS
         if pg is None:
-            return "investigating", "yahoo≠td（Polygon 無此代號）", None
-        return "unresolved", "yahoo≠polygon≠td", None
-    return "investigating", "yahoo≠polygon" if pg is not None else "no_second_source", None
+            return "investigating", "yahoo≠td（Polygon 無此代號）"
+        return "unresolved", "yahoo≠polygon≠td"
+    return "investigating", "yahoo≠polygon" if pg is not None else "no_second_source"
 
 
 def judge_intraday(mine, pgb, tdb):
-    """15 分判定 → (status, basis, {HH:MM: 修正 bar})。只修價格；量照本地。"""
+    """15 分判定 → (status, basis, [被剔除的 HH:MM])。2026-12-08 起只給判定、不給數值。"""
     n, ok, bad = compare_bars(mine, pgb)
     if n == 0:
-        return "investigating", "no_polygon_intraday", {}
+        return "investigating", "no_polygon_intraday", []
     if not bad:
-        return "certified", "yahoo+polygon", {}
+        return "certified", "yahoo+polygon", []
     if ok / n >= BAR_AGREE and tdb is None:
-        return "certified", "yahoo+polygon(%d/%d)" % (ok, n), {}
+        return "certified", "yahoo+polygon(%d/%d)" % (ok, n), []
     if tdb is None:
-        return "investigating", "yahoo≠polygon(%d/%d)" % (ok, n), {}
-    fixes, unresolved = {}, 0
+        return "investigating", "yahoo≠polygon(%d/%d)" % (ok, n), []
+    rej, unresolved = [], 0
     for k in bad:
         t = tdb.get(k)
         if t is None:
@@ -222,14 +226,15 @@ def judge_intraday(mine, pgb, tdb):
         elif bar_eq(mine[k], t):
             continue
         elif bar_eq(pgb[k], t):
-            fixes[k] = dict(pgb[k], volume=mine[k].get("volume"))
+            rej.append(k)
         else:
             unresolved += 1
+    rej.sort()
     if unresolved:
-        return "unresolved", "yahoo/polygon/td 不一致 %d 根" % unresolved, fixes
-    if fixes:
-        return "corrected", "polygon+td", fixes
-    return "certified", "yahoo+td", {}
+        return "unresolved", "yahoo/polygon/td 不一致 %d 根" % unresolved, rej
+    if rej:
+        return "rejected", REJ_BASIS, rej
+    return "certified", "yahoo+td", []
 
 
 # ══ 執行 ════════════════════════════════════════════════════════════
@@ -363,7 +368,7 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     td_left = CERT_TD_CAP - TD_SAMPLE if td is not None else 0
     st = {"pg_calls": 1 if g is not None else 0, "td_calls": 0, "deep_done": 0}
     tally = {"deep": {}, "sample": {}}
-    fixes_rows, queue = [], []
+    rej_rows, queue = [], []
     for rank, x in enumerate(susp, 1):
         s = x["symbol"]
         if time.monotonic() > deadline:
@@ -394,31 +399,20 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
                 tdi = td_bars(vals, day) if ok_ == "ok" else None
         st["deep_done"] += 1
         if y is not None:
-            stt, basis, fix = judge_daily(y, pgd.get(tk), tdd)
-            row = dict(status=stt, basis=basis, check=x["check"], rank=rank)
-            if fix:
-                row.update(fix)
-            res[(s, "1d")] = row
+            stt, basis = judge_daily(y, pgd.get(tk), tdd)
+            res[(s, "1d")] = dict(status=stt, basis=basis, check=x["check"], rank=rank)
         if mine:
             stt, basis, fx = judge_intraday(mine, pgb, tdi)
             res[(s, "15min")] = dict(status=stt, basis=basis, check="intraday_deep", rank=rank)
             res[(s, "1hour")] = dict(status=stt, basis=basis, check="intraday_deep", rank=rank)
-            if fx:
-                for k, b in sorted(fx.items()):
-                    fixes_rows.append(dict(symbol=s, date=day, layer="15min", timestamp="%s %s" % (day, k),
-                                           status="corrected", basis="polygon+td", check="intraday_deep",
-                                           rank=rank, note="", **{q: b[q] for q in ("open", "high", "low", "close",
-                                                                                     "volume")}))
-                fixed = dict(mine)
-                fixed.update({k: dict(mine[k], **{q: fx[k][q] for q in ("open", "high", "low", "close")})
-                              for k in fx})
-                hours = to_hours(fixed)
-                for hk in sorted({hour_key(k) for k in fx}):
-                    b = hours[hk]
-                    fixes_rows.append(dict(symbol=s, date=day, layer="1hour", timestamp="%s %s" % (day, hk),
-                                           status="corrected", basis="polygon+td（由修正後 15 分合成）",
-                                           check="intraday_deep", rank=rank, note="",
-                                           **{q: b[q] for q in ("open", "high", "low", "close", "volume")}))
+            # 2026-12-08 只給判定：被剔除的根只列時間、不附數值；1 小時列出包含該根的小時
+            for k in fx:
+                rej_rows.append(dict(symbol=s, date=day, layer="15min", timestamp="%s %s" % (day, k),
+                                     status="rejected", basis=REJ_BASIS, check="intraday_deep", rank=rank, note=""))
+            for hk in sorted({hour_key(k) for k in fx}):
+                rej_rows.append(dict(symbol=s, date=day, layer="1hour", timestamp="%s %s" % (day, hk),
+                                     status="rejected", basis=REJ_BASIS + "（含被剔除的 15 分）",
+                                     check="intraday_deep", rank=rank, note=""))
             if stt == "investigating":
                 queue.append(dict(symbol=s, date=day, rank=rank, reason="intraday", first_seen=day, attempts=1))
 
@@ -471,12 +465,9 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     rows = []
     for (s, L), v in sorted(res.items()):
         rows.append(dict(symbol=s, date=day, layer=L, timestamp="", status=v["status"], basis=v["basis"],
-                         check=v.get("check", ""), rank=v.get("rank"), note=v.get("note", ""),
-                         open=v.get("open"), high=v.get("high"), low=v.get("low"), close=v.get("close"),
-                         volume=v.get("volume")))
-    rows += fixes_rows
-    cols = ["symbol", "date", "layer", "timestamp", "status", "basis", "check", "rank", "note",
-            "open", "high", "low", "close", "volume"]
+                         check=v.get("check", ""), rank=v.get("rank"), note=v.get("note", "")))
+    rows += rej_rows
+    cols = ["symbol", "date", "layer", "timestamp", "status", "basis", "check", "rank", "note"]
     df = pd.DataFrame(rows, columns=cols)
     qdf = pd.DataFrame(queue, columns=["symbol", "date", "rank", "reason", "first_seen", "attempts"])
     cnt = {}
@@ -485,7 +476,7 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
             cnt.setdefault(r["layer"], {}).setdefault(r["status"], 0)
             cnt[r["layer"]][r["status"]] += 1
     return dict(result=df, queue=qdf, counts=cnt, stats=st, sample=sample, td_status=td_status, suspects=len(susp),
-                corrected_bars=len(fixes_rows), in_list_suspects=sum(x["in_list"] for x in susp))
+                rejected_bars=sum(1 for r in rej_rows if r["layer"] == "15min"), in_list_suspects=sum(x["in_list"] for x in susp))
 
 
 def et_yesterday(now=None):
@@ -555,19 +546,19 @@ def main():
     rb, qb = to_parquet(out["result"]), to_parquet(out["queue"])
     man = {"date": a.date, "trial": True, "upload": "ok", "processed_at": now_iso(),
            "minutes": round((time.monotonic() - t0) / 60, 1), "counts": out["counts"], "suspects": out["suspects"],
-           "in_list_suspects": out["in_list_suspects"], "corrected_bars": out["corrected_bars"],
+           "in_list_suspects": out["in_list_suspects"], "rejected_bars": out["rejected_bars"],
            "polygon_calls": out["stats"]["pg_calls"], "td_calls": out["stats"]["td_calls"],
            "deep_done": out["stats"]["deep_done"], "td_sample": out["sample"],
            "td_status": out.get("td_status"), "td_usage_start": td_usage_start, "td_usage_end": td_usage_end,
            "h1_checked": out["stats"].get("h1_checked"), "h1_mismatch": out["stats"].get("h1_mismatch"),
-           "rules": "修正值兩家以上一致才給（basis 寫來源）；只有 Polygon 一家只給判定；量只判定不修正（試跑版）",
+           "rules": "只給判定、不提供數值（2026-12-08 Jun）：Polygon＋TD 一致且與 Yahoo 不同＝rejected；量只判定（試跑版）",
            "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest()}}
     hf.add(base + "/result.parquet", rb)
     hf.add(base + "/queue.parquet", qb)
     hf.add(base + "/manifest.json", json.dumps(man, ensure_ascii=False, indent=1))
     hf.flush(".", "daily_cert 試跑 %s" % a.date)
-    log("[每日認證] ✅ 已寫 %s：%s；修正根數 %d；用時 %.1f 分" % (base, json.dumps(out["counts"], ensure_ascii=False),
-                                                       out["corrected_bars"], man["minutes"]))
+    log("[每日認證] ✅ 已寫 %s：%s；剔除分時根數 %d；用時 %.1f 分" % (base, json.dumps(out["counts"], ensure_ascii=False),
+                                                         out["rejected_bars"], man["minutes"]))
     return 0
 
 

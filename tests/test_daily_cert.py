@@ -60,8 +60,9 @@ ok(h["09:30"]["high"] == 3 and h["09:30"]["low"] == 0.5 and h["09:30"]["close"] 
    and "10:30" in h, "to_hours")
 y, p, t = bar(10, 11, 9, 10.5, 1000), bar(10, 11, 9, 10.8, 1000), bar(10, 11, 9, 10.8, 1010)
 ok(C.judge_daily(y, y, None)[0] == "certified", "日線兩家一致")
-st, basis, fix = C.judge_daily(y, p, t)
-ok(st == "corrected" and basis == "polygon+td" and fix["close"] == 10.8, "日線 Polygon＋TD 一致 → 修正")
+# 2026-12-08 Jun「改成只给判定」：Polygon＋TD 一致、與 Yahoo 不同 → 剔除，不給數值
+jd = C.judge_daily(y, p, t)
+ok(jd == ("rejected", C.REJ_BASIS), "日線 Polygon＋TD 一致 → 剔除、只回判定不回數值")
 ok(C.judge_daily(y, p, y)[:2] == ("certified", "yahoo+td"), "日線 TD 站本地")
 ok(C.judge_daily(y, p, None)[0] == "investigating", "日線只有 Polygon 不同 → 只判定查證中")
 ok(C.judge_daily(y, p, bar(10, 11, 9, 11.5))[0] == "unresolved", "三家不同 → 無解")
@@ -70,8 +71,8 @@ mine = {"09:30": bar(10, 11, 9, 10), "09:45": bar(10, 12, 9, 10)}
 pgb = {"09:30": bar(10, 11, 9, 10), "09:45": bar(10, 11, 9, 10)}
 ok(C.judge_intraday(mine, pgb, None)[0] == "investigating", "分時不符無 TD → 查證中")
 st, basis, fx = C.judge_intraday(mine, pgb, {"09:45": bar(10, 11, 9, 10)})
-ok(st == "corrected" and list(fx) == ["09:45"] and fx["09:45"]["high"] == 11 and fx["09:45"]["volume"] == 100,
-   "分時 Polygon＋TD 一致 → 修正價格、量照本地")
+ok(st == "rejected" and basis == C.REJ_BASIS and fx == ["09:45"],
+   "分時 Polygon＋TD 一致 → 剔除該根、只列時間不給數值")
 ok(C.judge_intraday(mine, pgb, {"09:45": bar(10, 12, 9, 10)})[:2] == ("certified", "yahoo+td"), "分時 TD 站本地")
 ok(C.judge_intraday(mine, {}, None)[0] == "investigating", "Polygon 無分時 → 查證中")
 
@@ -166,14 +167,16 @@ out = C.run(D, hf, pg, td, {"DBAD"}, lambda *a: None, time.monotonic() + 600, ra
 r = out["result"]
 get = lambda s, L: r[(r.symbol == s) & (r.layer == L) & (r.timestamp == "")].iloc[0]
 ok(get("GOOD", "1d").status == "certified" and get("GOOD", "15min").basis == "yahoo_self+polygon_daily", "乾淨直接認證")
-ok(get("DBAD", "1d").status == "corrected" and get("DBAD", "1d").close == 10.6 and get("DBAD", "1d")["rank"] == 1,
-   "日線不符、清單內排第 1、Polygon＋TD 一致 → 修正")
-ok(get("HL", "15min").status == "corrected", "高低超出 → Polygon＋TD 一致 → 分時修正")
+ok(get("DBAD", "1d").status == "rejected" and get("DBAD", "1d")["rank"] == 1,
+   "日線不符、清單內排第 1、Polygon＋TD 一致 → 剔除")
+ok(get("HL", "15min").status == "rejected", "高低超出 → Polygon＋TD 一致 → 分時剔除")
 fx = r[(r.symbol == "HL") & (r.timestamp != "")]
-ok(set(fx.layer) == {"15min", "1hour"} and (fx[fx.layer == "15min"].timestamp == D + " 10:00").all(),
-   "修正列：15 分 10:00＋1 小時 09:30 格")
-ok(fx[fx.layer == "1hour"].iloc[0].timestamp == D + " 09:30" and fx[fx.layer == "1hour"].iloc[0].high == 10.5,
-   "1 小時由修正後 15 分合成")
+ok(set(fx.layer) == {"15min", "1hour"} and (fx[fx.layer == "15min"].timestamp == D + " 10:00").all()
+   and (fx.status == "rejected").all(), "剔除列：15 分 10:00＋1 小時 09:30 格")
+ok(fx[fx.layer == "1hour"].iloc[0].timestamp == D + " 09:30", "1 小時列出包含被剔除根的小時")
+ok(not ({"open", "high", "low", "close", "volume"} & set(r.columns)), "結果表沒有任何數值欄（只給判定）")
+ok(out["rejected_bars"] == 1 and "corrected_bars" not in out, "統計改為剔除分時根數")
+ok("corrected" not in set(r.status), "不再出現 corrected")
 ok(get("NOPG", "1d").status == "investigating" and "Polygon 無此代號" in get("NOPG", "1d").basis, "Polygon 無此代號、TD 不同 → 只兩家，查證中")
 ok(("%s/%s.parquet" % (C.REF, D)) in hf.added, "存 Polygon 參考日線")
 ok(pg.calls[0] == "g" and sum(1 for c in pg.calls if c != "g") == 3, "Polygon：1 次全市場＋3 支深查")
