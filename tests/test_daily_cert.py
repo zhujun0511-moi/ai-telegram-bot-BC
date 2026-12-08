@@ -178,6 +178,32 @@ ok(get("NOPG", "1d").status == "investigating" and "Polygon 無此代號" in get
 ok(("%s/%s.parquet" % (C.REF, D)) in hf.added, "存 Polygon 參考日線")
 ok(pg.calls[0] == "g" and sum(1 for c in pg.calls if c != "g") == 3, "Polygon：1 次全市場＋3 支深查")
 ok(out["sample"]["n"] == 1 and out["sample"]["agree"] == 1, "抽查 1 支（只有 GOOD 可抽）")
+# 2026-12-08：TD 回應狀態分深查／抽查記次數；一回 quota_day 就不再打 TD
+ok(out["td_status"]["sample"] == {"ok": 1} and sum(out["td_status"]["deep"].values()) == len(td.calls) - 1
+   and out["stats"]["td_calls"] == len(td.calls) and set(out["td_status"]["deep"]) == {"ok"}, "TD 狀態記次數")
+
+
+class QuotaTD(FakeTD):
+    def series(self, s, interval, a, b):
+        self.calls.append((s, interval))
+        return "quota_day", None
+
+
+tdq = QuotaTD()
+oq = C.run(D, FakeHF(files), FakePG(), tdq, {"DBAD"}, lambda *a: None, time.monotonic() + 600, random.Random(1))
+ok(len(tdq.calls) == 1 and oq["stats"]["td_calls"] == 1 and oq["td_status"]["deep"].get("quota_day") == 1
+   and oq["td_status"]["deep"].get("skipped_quota", 0) >= 1 and oq["td_status"]["sample"] == {"skipped_quota": 1}
+   and oq["sample"]["no_data"] == 1, "TD 當日額度用盡 → 之後深查、抽查都不再打 TD，記 skipped_quota")
+
+
+class EmptyTD(FakeTD):
+    def series(self, s, interval, a, b):
+        return "ok", []
+
+
+tl, st0 = {}, {"td_calls": 0}
+ok(C.td_call(EmptyTD(), tl, "sample", st0, "X", "15min", D) == ("ok", []) and tl == {"sample": {"ok_empty": 1}}
+   and st0["td_calls"] == 1, "TD 回 ok 但空 → ok_empty")
 # 時間上限：deadline 已過 → 疑點全部查證中、進 queue
 hf2, pg2 = FakeHF(files), FakePG()
 out2 = C.run(D, hf2, pg2, None, set(), lambda *a: None, time.monotonic() - 1, random.Random(1))

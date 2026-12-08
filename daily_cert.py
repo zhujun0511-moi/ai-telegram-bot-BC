@@ -270,6 +270,22 @@ def prev_day_of(hf, day):
     return ds[-1] if ds else None
 
 
+def td_call(td, tally, kind, st, symbol, interval, day):
+    """2026-12-08 Jun「同意」：TD 每次回什麼都記次數（tally[kind][狀態]）；一回 quota_day，本次執行之後都不再打 TD。
+    狀態：ok／ok_empty／quota_day／plan_restricted／not_found／error／skipped_quota。只記次數，不含代號與價格。"""
+    box = tally.setdefault(kind, {})
+    if tally.get("_stop"):
+        box["skipped_quota"] = box.get("skipped_quota", 0) + 1
+        return "skipped_quota", None
+    ok_, vals = td.series(symbol, interval, day, day)
+    st["td_calls"] += 1
+    k = "ok_empty" if ok_ == "ok" and not vals else ok_
+    box[k] = box.get(k, 0) + 1
+    if ok_ == "quota_day":
+        tally["_stop"] = True
+    return ok_, vals
+
+
 def run(day, hf, pg, td, in_list, log, deadline, rnd):
     import pandas as pd
     up = load_upload(hf, day, log)
@@ -346,6 +362,7 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     # 5. 深查
     td_left = CERT_TD_CAP - TD_SAMPLE if td is not None else 0
     st = {"pg_calls": 1 if g is not None else 0, "td_calls": 0, "deep_done": 0}
+    tally = {"deep": {}, "sample": {}}
     fixes_rows, queue = [], []
     for rank, x in enumerate(susp, 1):
         s = x["symbol"]
@@ -366,15 +383,13 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
         tdd = tdi = None
         if td is not None and td_left > 0 and (need_td_d or need_td_i):
             if need_td_d and td_left > 0:
-                ok_, vals = td.series(s, "1day", day, day)
-                st["td_calls"] += 1
+                ok_, vals = td_call(td, tally, "deep", st, s, "1day", day)
                 td_left -= 1
                 if ok_ == "ok" and vals:
                     v = [z for z in vals if str(z.get("datetime"))[:10] == day]
                     tdd = {k: v[0].get(k) for k in ("open", "high", "low", "close", "volume")} if v else None
             if need_td_i and td_left > 0:
-                ok_, vals = td.series(s, "15min", day, day)
-                st["td_calls"] += 1
+                ok_, vals = td_call(td, tally, "deep", st, s, "15min", day)
                 td_left -= 1
                 tdi = td_bars(vals, day) if ok_ == "ok" else None
         st["deep_done"] += 1
@@ -413,8 +428,7 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
         cands = sorted({k[0] for k, v in res.items() if k[1] == "15min" and v["status"] == "certified"
                         and v["basis"] == "yahoo_self+polygon_daily"})
         for s in rnd.sample(cands, min(TD_SAMPLE, len(cands))):
-            ok_, vals = td.series(s, "15min", day, day)
-            st["td_calls"] += 1
+            ok_, vals = td_call(td, tally, "sample", st, s, "15min", day)
             sample["n"] += 1
             tb = td_bars(vals, day) if ok_ == "ok" else {}
             n, ok, _ = compare_bars(bars[s], tb)
@@ -426,6 +440,10 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
                 sample["disagree"] += 1
     log("[每日認證] 深查 %d 支；Polygon %d 次、TD %d 次；抽查 %s" % (
         st["deep_done"], st["pg_calls"], st["td_calls"], json.dumps(sample, ensure_ascii=False)))
+    td_status = {k: tally[k] for k in ("deep", "sample")}
+    log("[每日認證] TD 回應：深查 %s；抽查 %s%s" % (
+        json.dumps(td_status["deep"], ensure_ascii=False), json.dumps(td_status["sample"], ensure_ascii=False),
+        "（當日額度用盡，之後未再打 TD）" if tally.get("_stop") else ""))
 
     # 7. B：本地 h1（Yahoo 原生 60 分，不是 15 分合成）對 15 分合成小時線；已認證但不符 → 1 小時層改查證中
     h1 = up.get("h1")
@@ -466,7 +484,7 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
         if not r["timestamp"]:
             cnt.setdefault(r["layer"], {}).setdefault(r["status"], 0)
             cnt[r["layer"]][r["status"]] += 1
-    return dict(result=df, queue=qdf, counts=cnt, stats=st, sample=sample, suspects=len(susp),
+    return dict(result=df, queue=qdf, counts=cnt, stats=st, sample=sample, td_status=td_status, suspects=len(susp),
                 corrected_bars=len(fixes_rows), in_list_suspects=sum(x["in_list"] for x in susp))
 
 
@@ -522,8 +540,13 @@ def main():
     if not td.ready():
         td = None
         log("[每日認證] ⚠️ 沒有 TWELVE_KEY：不用第三家、不抽查")
+    # 2026-12-08：開跑前、結束後各查一次這把 TD 當日（UTC 日）已用多少，看是否被別的工作先用掉（每次查詢計 1）
+    td_usage_start = td.usage() if td is not None else None
+    log("[每日認證] TD 當日已用（開跑前）：%s" % td_usage_start)
     t0 = time.monotonic()
     out = run(a.date, hf, pg, td, in_list, log, t0 + a.deep_min * 60, random.Random(a.date))
+    td_usage_end = td.usage() if td is not None else None
+    log("[每日認證] TD 當日已用（結束後）：%s" % td_usage_end)
     if out is None:
         log("[每日認證] ❌ 交表讀不到或 sha256 不符")
         return 1
@@ -535,6 +558,7 @@ def main():
            "in_list_suspects": out["in_list_suspects"], "corrected_bars": out["corrected_bars"],
            "polygon_calls": out["stats"]["pg_calls"], "td_calls": out["stats"]["td_calls"],
            "deep_done": out["stats"]["deep_done"], "td_sample": out["sample"],
+           "td_status": out.get("td_status"), "td_usage_start": td_usage_start, "td_usage_end": td_usage_end,
            "h1_checked": out["stats"].get("h1_checked"), "h1_mismatch": out["stats"].get("h1_mismatch"),
            "rules": "修正值兩家以上一致才給（basis 寫來源）；只有 Polygon 一家只給判定；量只判定不修正（試跑版）",
            "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest()}}
