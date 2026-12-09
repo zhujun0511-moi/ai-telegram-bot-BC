@@ -1,0 +1,31 @@
+name: TMP E114 Grouped Hist (臨時，用完即刪)
+
+# 2026-12-08 Jun「同意」（本地 ADR-091）：抓 5 個 E114 歷史日期的 Polygon 全市場日線交付本地端。
+# 寫 dataset _daily_ref/polygon_grouped_hist/；公開日誌只印數量。登記：MongoDB_Standard_v3。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: polygon-key
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pymongo requests pytz huggingface_hub pandas pyarrow
+      - name: Run
+        env:
+          HF_TOKEN:    ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID:  ${{ secrets.HF_REPO_ID }}
+          POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
+          PYTHONUNBUFFERED: "1"
+        run: python tools/tmp_e114_grouped_hist.py
