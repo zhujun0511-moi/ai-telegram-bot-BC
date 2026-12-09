@@ -62,7 +62,6 @@ jobs:
           HF_TOKEN:         ${{ secrets.HF_TOKEN }}
           HF_REPO_ID:       ${{ secrets.HF_REPO_ID }}
           POLYGON_KEY:      ${{ secrets.POLYGON_KEY }}
-          TWELVE_KEY:       ${{ secrets.TWELVE_KEY }}
           PYTHONUNBUFFERED: "1"
           IN_DATE:          ${{ github.event.inputs.date }}
           IN_DEEP:          ${{ github.event.inputs.deep_min }}

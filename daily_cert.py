@@ -14,6 +14,13 @@ daily_cert.py — 每日上傳認證（2026-12-06，本地 ADR-086；Jun「照�
   5. 深查：疑點排序（清單內 → 價格問題〔日線不符／高低超出〕→ 量異常 → 成交額大到小），逐支抓 Polygon 15 分，
      做到時間上限為止；Polygon 與本地不符者用 TD 當第三家（上限 CERT_TD_CAP，先保留 TD_SAMPLE 給抽查）。
   6. 抽查：隨機 TD_SAMPLE 支已認證者用 TD 核 15 分，估規則錯誤率（只記統計）。
+  ➕ 2026-12-08 P1 認證改造（Jun「照范围做」；指導 handoff_subsystem_data_conventions.md §8；登記 MongoDB_Standard_v3
+     「2026-12-08 新增登記之三」）：上面 5 的 TD 第三家與 6 的抽查**已拿掉**（開跑時 TD 額度常已用光；仲裁移補抓站 P2）。
+     新增：結果加 category／reason 兩欄（第一類／第二類／收盤口徑／暫定）；收盤口徑（末根 15 分收盤≠日線收盤）只貼標籤，
+     清單內用 Mongo D（TD 日線）收盤免費核對，不一致轉第二類；報價快照（yahoo_quote）只認收盤、開高低暫定；
+     前一天重抓版的 15 分（清單外晚一天才有）做自洽＋Polygon 全市場日線（讀已存參考檔，不再花調用）；
+     待修清單 `_daily_result/_trial/_repair_list/repair_list.parquet`（累積、60 天期限；第一類只收第 0 層近似、第二類不分層；
+     前一天重抓版已不再超出的第一類點自動關閉＝yahoo_fixed）。
   7. 寫結果：result.parquet（代號×日×層；被剔除的分時根另列並帶 timestamp）、queue.parquet（查證中）、manifest.json。
 規則（Jun 12-06）：修正值兩家以上一致才給，basis 寫來源；只有 Polygon 一家只給判定。量只做判定、不做修正（試跑版）。
   ➕ 2026-12-08 Jun「改成只给判定」＋「照范围做」：**只給判定、不提供任何數值**（只用一家 Yahoo，Polygon／TD 只核對）。
@@ -33,8 +40,7 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 UP, RES, REF = "_daily_upload", "_daily_result", "_daily_ref/polygon_grouped"
-CERT_TD_CAP = 300            # 每日 TD 上限（試跑後定案）
-TD_SAMPLE = 50               # 每晚抽查支數
+# 2026-12-08 P1：CERT_TD_CAP／TD_SAMPLE 已移除（認證內不再打 TD；TD 仲裁移補抓站 P2）
 HL_TOL = 0.001               # 15 分超出日線高低容差
 PX_REL, PX_ABS = 0.001, 0.005  # 價格一致：相對 0.1% 或絕對 0.005 美元，取大
 VOL_TOL = 0.05               # 日線量一致：±5%
@@ -237,6 +243,109 @@ def judge_intraday(mine, pgb, tdb):
     return "certified", "yahoo+td", []
 
 
+# ══ 2026-12-08 P1 認證改造（Jun「照范围做」；指導 handoff_subsystem_data_conventions.md §8）══════════
+# 類別：第一類＝日線 Yahoo＝Polygon、15 分高低超出日線；第二類＝Yahoo≠Polygon（同級）；收盤口徑＝末根 15 分收盤≠日線收盤
+#       （只貼標籤、不送 TD；清單內用 Mongo D〔TD 日線〕免費核對）；暫定＝報價快照（yahoo_quote）開高低。
+CAT1, CAT2, CAT_CLOSE, CAT_PROV = "第一類", "第二類", "收盤口徑", "暫定"
+R_HL, R_CLOSE, R_QUOTE, R_VOL = "高低超出日線", "收盤口徑", "報價快照暫定", "成交量口徑"
+RL = RES + "/_trial/_repair_list"     # 待修清單（累積；登記 MongoDB_Standard_v3「2026-12-08 新增登記之三」）
+REPAIR_DAYS = 60
+TIER0_CLOSE, TIER0_VOL = 5.0, 1000000   # 第 0 層近似（當日收盤／當日量；本地正式定義＝20 日均量，名單待本地提供）
+RL_COLS = ["id", "symbol", "asset", "entity_id", "date", "layer", "bar_time", "fields", "reason", "category",
+           "tier0_approx", "first_seen", "deadline", "status", "attempts", "last_attempt", "outcome"]
+
+
+def hl_exceed(day_row, bars):
+    """bars＝{HH:MM: bar}；回高或低超出日線（>HL_TOL）的根，依時間排序。"""
+    if not bars or day_row is None:
+        return []
+    H, L = float(day_row["high"]), float(day_row["low"])
+    out = []
+    for k, b in bars.items():
+        if (H > 0 and float(b["high"]) > H * (1 + HL_TOL)) or (L > 0 and float(b["low"]) < L * (1 - HL_TOL)):
+            out.append(k)
+    return sorted(out)
+
+
+def close_caliber(day_row, bars):
+    """末根（15:45）收盤≠日線收盤 → True。沒有 15:45 那根（無成交缺根）不算。"""
+    if day_row is None or not bars or "15:45" not in bars:
+        return False
+    return not px_eq(bars["15:45"]["close"], day_row["close"])
+
+
+def diff_fields(y, p):
+    """日線哪幾欄不符 → 'open,close' 之類。"""
+    f = [k for k in ("open", "high", "low", "close") if not px_eq(y.get(k), p.get(k))]
+    yv, pv = float(y.get("volume") or 0), float(p.get("volume") or 0)
+    if not (pv <= 0 and yv <= 0) and not (pv > 0 and abs(yv / pv - 1) <= VOL_TOL):
+        f.append("volume")
+    return ",".join(f)
+
+
+def bar_fields(y, b):
+    """單根 15 分對日線：超出的是 high／low。"""
+    f = []
+    if float(b["high"]) > float(y["high"]) * (1 + HL_TOL):
+        f.append("high")
+    if float(b["low"]) < float(y["low"]) * (1 - HL_TOL):
+        f.append("low")
+    return ",".join(f)
+
+
+def tier0_approx(y):
+    try:
+        return float(y["close"]) >= TIER0_CLOSE and float(y.get("volume") or 0) >= TIER0_VOL
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def bar_time(day, k):
+    """'YYYY-MM-DD' + 'HH:MM' → 美東帶時區 ISO；k 空＝日線，回 ''。"""
+    if not k:
+        return ""
+    return dt.datetime.fromisoformat("%s %s" % (day, k)).replace(tzinfo=ET).isoformat()
+
+
+def repair_item(symbol, asset, day, layer, k, fields, reason, category, tier0, today):
+    fs = dt.date.fromisoformat(today)
+    return dict(id="%s|%s|%s|%s|%s" % (symbol, day, layer, k or "", category), symbol=symbol, asset=asset or "",
+                entity_id="", date=day, layer=layer, bar_time=bar_time(day, k), fields=fields, reason=reason,
+                category=category, tier0_approx=bool(tier0), first_seen=today,
+                deadline=(fs + dt.timedelta(days=REPAIR_DAYS)).isoformat(), status="open", attempts=0,
+                last_attempt="", outcome="")
+
+
+def merge_repair(old, new, fixed_ids, today):
+    """old／new＝list[dict]。既有的不動（首見日、嘗試次數保留）；新 id 加入；fixed_ids（前一天重抓版已不再超出）→ 關閉。"""
+    by = {r["id"]: dict(r) for r in old}
+    added = 0
+    for r in new:
+        if r["id"] not in by:
+            by[r["id"]] = dict(r)
+            added += 1
+    closed = 0
+    for i in fixed_ids:
+        r = by.get(i)
+        if r is not None and r["status"] == "open":
+            r.update(status="closed", outcome="yahoo_fixed", attempts=int(r.get("attempts") or 0) + 1,
+                     last_attempt=today)
+            closed += 1
+    rows = sorted(by.values(), key=lambda r: (r["date"], r["symbol"], r["layer"], r["bar_time"], r["category"]))
+    return rows, added, closed
+
+
+def add_reason(row, reason, category=None):
+    """在結果列附加原因代碼（已有就用「；」接）；category 只在原本沒有時填。"""
+    rs = [x for x in (row.get("reason") or "").split("；") if x]
+    if reason not in rs:
+        rs.append(reason)
+    row["reason"] = "；".join(rs)
+    if category and not row.get("category"):
+        row["category"] = category
+    return row
+
+
 # ══ 執行 ════════════════════════════════════════════════════════════
 
 def read_parquet(hf, path):
@@ -275,40 +384,47 @@ def prev_day_of(hf, day):
     return ds[-1] if ds else None
 
 
-def td_call(td, tally, kind, st, symbol, interval, day):
-    """2026-12-08 Jun「同意」：TD 每次回什麼都記次數（tally[kind][狀態]）；一回 quota_day，本次執行之後都不再打 TD。
-    狀態：ok／ok_empty／quota_day／plan_restricted／not_found／error／skipped_quota。只記次數，不含代號與價格。"""
-    box = tally.setdefault(kind, {})
-    if tally.get("_stop"):
-        box["skipped_quota"] = box.get("skipped_quota", 0) + 1
-        return "skipped_quota", None
-    ok_, vals = td.series(symbol, interval, day, day)
-    st["td_calls"] += 1
-    k = "ok_empty" if ok_ == "ok" and not vals else ok_
-    box[k] = box.get(k, 0) + 1
-    if ok_ == "quota_day":
-        tally["_stop"] = True
-    return ok_, vals
+def load_repair(hf):
+    """讀累積待修清單 → list[dict]；沒有回 []。"""
+    b = hf.read_bytes(RL + "/repair_list.parquet")
+    if not b:
+        return []
+    import pandas as pd
+    df = pd.read_parquet(io.BytesIO(b))
+    return [{k: r.get(k) for k in RL_COLS} for r in df.to_dict("records")]
 
 
-def run(day, hf, pg, td, in_list, log, deadline, rnd):
+def load_ref(hf, day):
+    """前一次存的 Polygon 全市場日線參考檔 → {polygon_ticker: dict}；沒有回 None。"""
+    b = hf.read_bytes("%s/%s.parquet" % (REF, day))
+    if not b:
+        return None
+    import pandas as pd
+    df = pd.read_parquet(io.BytesIO(b))
+    return {r["polygon_ticker"]: r for r in df.to_dict("records")}
+
+
+def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
+    """td_daily＝callable(symbols, day) → {代號: TD 日線收盤}（讀 Mongo D、不花額度）；None＝不核。
+    2026-12-08 P1：認證內不再呼叫 TD（仲裁移補抓站 P2）；rnd 保留介面（不再抽查）。"""
     import pandas as pd
     up = load_upload(hf, day, log)
     if up is None:
         return None
-    d, m = up["daily"], up["m15"]
-    d = d[d["date"].astype(str).str[:10] == day]
+    d_all, m_all = up["daily"], up["m15"]
+    d = d_all[d_all["date"].astype(str).str[:10] == day]
     days = {r["symbol"]: r for r in d.to_dict("records")}
-    # 2026-12-06 Jun「同意 push」A：本地正式交表含兩天（前一交易日重抓版＋當天），15 分先按美東日期篩出當天
-    m = m.copy()
-    ts = list(pd.to_datetime(m["timestamp"]))
-    m = m[[et_day(t) == day for t in ts]].copy()
-    m["k"] = [hhmm(t) for t in pd.to_datetime(m["timestamp"])]
+    # 2026-12-06 Jun「同意 push」A：本地正式交表含兩天（前一交易日重抓版＋當天），15 分先按美東日期分開
+    m_all = m_all.copy()
+    ts = list(pd.to_datetime(m_all["timestamp"]))
+    m_all["d"] = [et_day(t) for t in ts]
+    m_all["k"] = [hhmm(t) for t in ts]
+    m = m_all[m_all["d"] == day]
     bars = {}
     for r in m.to_dict("records"):
         bars.setdefault(r["symbol"], {})[r["k"]] = r
     syms = sorted(set(days) | set(bars))
-    asset = {r["symbol"]: r.get("asset") for r in up["daily"].to_dict("records")}
+    asset = {r["symbol"]: r.get("asset") for r in d_all.to_dict("records")}
     log("[每日認證] %s：日線 %d 支、15 分 %d 支" % (day, len(days), len(bars)))
 
     # 2. 自身一致性
@@ -320,7 +436,7 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
         prev = load_upload(hf, pday, log)
         if prev is not None:
             pdm = {(r["symbol"], str(r["date"])[:10]): r for r in prev["daily"].to_dict("records")}
-            for r in up["daily"].to_dict("records"):
+            for r in d_all.to_dict("records"):
                 o = pdm.get((r["symbol"], str(r["date"])[:10]))
                 if o is not None and not daily_eq(r, o):
                     overlap_bad.add(r["symbol"])
@@ -341,11 +457,24 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
     ref = pd.DataFrame([dict(polygon_ticker=k, date=day, **v) for k, v in pgd.items()])
     hf.add("%s/%s.parquet" % (REF, day), to_parquet(ref))
 
-    res, susp = {}, []
+    def is_quote(y):
+        return y is not None and str(y.get("source") or "") == "yahoo_quote"
+
+    def day_ok(y, p):
+        # 只比價格：報價快照只認收盤（開高低暫定，週末整週版取代）；量不同屬口徑（收盤競價量／場外成交），只貼標籤、不進待修清單
+        if y is None or p is None:
+            return False
+        return px_eq(y.get("close"), p.get("close")) if is_quote(y) else bar_eq(y, p)
+
+    def vol_label(row, y, p):
+        if y is not None and p is not None and not is_quote(y) and "volume" in diff_fields(y, p):
+            add_reason(row, R_VOL)
+
+    res, susp, new_items = {}, [], []
     for s in syms:
         y = days.get(s)
         p = pgd.get(pg_ticker(s))
-        dok = y is not None and p is not None and daily_eq(y, p)
+        dok = day_ok(y, p)
         c = sc[s]
         clean = c["hl"] == 0 and c["vol"] == 0 and s not in overlap_bad
         if y is not None and dok and clean:
@@ -353,6 +482,9 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
                 if L == "1d" or s in bars:
                     res[(s, L)] = dict(status="certified", basis="yahoo+polygon" if L == "1d" else
                                        "yahoo_self+polygon_daily", check="daily_vs_polygon")
+            if is_quote(y):
+                add_reason(res[(s, "1d")], R_QUOTE, CAT_PROV)
+            vol_label(res[(s, "1d")], y, p)
             continue
         dollar = float(y["close"]) * float(y.get("volume") or 0) if y is not None else 0.0
         susp.append(dict(symbol=s, in_list=s in in_list, daily_bad=(y is not None and not dok), hl=c["hl"],
@@ -364,11 +496,9 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
         len({k[0] for k in res}), len(susp), sum(x["in_list"] for x in susp), sum(x["daily_bad"] for x in susp),
         sum(x["hl"] > 0 for x in susp), sum(x["vol"] > 0 for x in susp), sum(x["no_pg"] for x in susp)))
 
-    # 5. 深查
-    td_left = CERT_TD_CAP - TD_SAMPLE if td is not None else 0
+    # 5. 深查（只用 Polygon 15 分；2026-12-08 P1 起認證內不打 TD）
     st = {"pg_calls": 1 if g is not None else 0, "td_calls": 0, "deep_done": 0}
-    tally = {"deep": {}, "sample": {}}
-    rej_rows, queue = [], []
+    queue = []
     for rank, x in enumerate(susp, 1):
         s = x["symbol"]
         if time.monotonic() > deadline:
@@ -379,65 +509,81 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
             continue
         y = days.get(s)
         tk = pg_ticker(s)
+        p = pgd.get(tk)
+        dok = day_ok(y, p)
         j = pg.aggs_raw(tk, 15, "minute", day, day)
         st["pg_calls"] += 1
         pgb = regular_bars((j or {}).get("results"), day)
-        mine = {k: v for k, v in bars.get(s, {}).items()}
-        need_td_d = y is not None and x["daily_bad"]
-        need_td_i = bool(mine) and bool(pgb) and bool(compare_bars(mine, pgb)[2])
-        tdd = tdi = None
-        if td is not None and td_left > 0 and (need_td_d or need_td_i):
-            if need_td_d and td_left > 0:
-                ok_, vals = td_call(td, tally, "deep", st, s, "1day", day)
-                td_left -= 1
-                if ok_ == "ok" and vals:
-                    v = [z for z in vals if str(z.get("datetime"))[:10] == day]
-                    tdd = {k: v[0].get(k) for k in ("open", "high", "low", "close", "volume")} if v else None
-            if need_td_i and td_left > 0:
-                ok_, vals = td_call(td, tally, "deep", st, s, "15min", day)
-                td_left -= 1
-                tdi = td_bars(vals, day) if ok_ == "ok" else None
+        mine = dict(bars.get(s, {}))
         st["deep_done"] += 1
+        t0 = tier0_approx(y) if y is not None else False
         if y is not None:
-            stt, basis = judge_daily(y, pgd.get(tk), tdd)
-            res[(s, "1d")] = dict(status=stt, basis=basis, check=x["check"], rank=rank)
-        if mine:
-            stt, basis, fx = judge_intraday(mine, pgb, tdi)
-            res[(s, "15min")] = dict(status=stt, basis=basis, check="intraday_deep", rank=rank)
-            res[(s, "1hour")] = dict(status=stt, basis=basis, check="intraday_deep", rank=rank)
-            # 2026-12-08 只給判定：被剔除的根只列時間、不附數值；1 小時列出包含該根的小時
-            for k in fx:
-                rej_rows.append(dict(symbol=s, date=day, layer="15min", timestamp="%s %s" % (day, k),
-                                     status="rejected", basis=REJ_BASIS, check="intraday_deep", rank=rank, note=""))
-            for hk in sorted({hour_key(k) for k in fx}):
-                rej_rows.append(dict(symbol=s, date=day, layer="1hour", timestamp="%s %s" % (day, hk),
-                                     status="rejected", basis=REJ_BASIS + "（含被剔除的 15 分）",
-                                     check="intraday_deep", rank=rank, note=""))
-            if stt == "investigating":
-                queue.append(dict(symbol=s, date=day, rank=rank, reason="intraday", first_seen=day, attempts=1))
-
-    # 6. 抽查
-    sample = {"n": 0, "agree": 0, "disagree": 0, "no_data": 0}
-    if td is not None:
-        cands = sorted({k[0] for k, v in res.items() if k[1] == "15min" and v["status"] == "certified"
-                        and v["basis"] == "yahoo_self+polygon_daily"})
-        for s in rnd.sample(cands, min(TD_SAMPLE, len(cands))):
-            ok_, vals = td_call(td, tally, "sample", st, s, "15min", day)
-            sample["n"] += 1
-            tb = td_bars(vals, day) if ok_ == "ok" else {}
-            n, ok, _ = compare_bars(bars[s], tb)
-            if n == 0:
-                sample["no_data"] += 1
-            elif ok / n >= BAR_AGREE:
-                sample["agree"] += 1
+            if dok:
+                res[(s, "1d")] = dict(status="certified", basis="yahoo+polygon", check=x["check"], rank=rank)
+                if is_quote(y):
+                    add_reason(res[(s, "1d")], R_QUOTE, CAT_PROV)
+                vol_label(res[(s, "1d")], y, p)
             else:
-                sample["disagree"] += 1
-    log("[每日認證] 深查 %d 支；Polygon %d 次、TD %d 次；抽查 %s" % (
-        st["deep_done"], st["pg_calls"], st["td_calls"], json.dumps(sample, ensure_ascii=False)))
-    td_status = {k: tally[k] for k in ("deep", "sample")}
-    log("[每日認證] TD 回應：深查 %s；抽查 %s%s" % (
-        json.dumps(td_status["deep"], ensure_ascii=False), json.dumps(td_status["sample"], ensure_ascii=False),
-        "（當日額度用盡，之後未再打 TD）" if tally.get("_stop") else ""))
+                stt, basis = judge_daily(y, p, None)
+                res[(s, "1d")] = dict(status=stt, basis=basis, check=x["check"], rank=rank)
+                if p is not None:
+                    res[(s, "1d")]["category"] = CAT2
+                    new_items.append(repair_item(s, asset.get(s), day, "1d", "", diff_fields(y, p),
+                                                 "日線 yahoo≠polygon", CAT2, t0, day))
+        if mine:
+            stt, basis, _ = judge_intraday(mine, pgb, None)
+            n, okn, bad = compare_bars(mine, pgb)
+            row = dict(status=stt, basis=basis, check="intraday_deep", rank=rank)
+            if bad:
+                row["category"] = CAT2
+                if stt == "certified":
+                    row["note"] = "含 %d 根 yahoo≠polygon（進待修清單）" % len(bad)
+                for k in bad:
+                    new_items.append(repair_item(s, asset.get(s), day, "15min", k, "ohlc", "15 分 yahoo≠polygon",
+                                                 CAT2, t0, day))
+            else:
+                hk = hl_exceed(y, mine) if (y is not None and dok and n) else []
+                if hk:
+                    # 第一類：兩家 15 分一致、日線一致，但 15 分高低超出日線 → 暫時不修、標記、第 0 層進待修清單
+                    row = dict(status="investigating", basis="yahoo=polygon，15 分高低超出日線", check="intraday_deep",
+                               rank=rank, category=CAT1, reason=R_HL,
+                               note="" if t0 else "非第 0 層只標記")
+                    if t0:
+                        for k in hk:
+                            new_items.append(repair_item(s, asset.get(s), day, "15min", k, bar_fields(y, mine[k]),
+                                                         R_HL, CAT1, t0, day))
+            res[(s, "15min")] = row
+            res[(s, "1hour")] = dict(row)
+            if stt == "investigating" and not row.get("category"):
+                queue.append(dict(symbol=s, date=day, rank=rank, reason="intraday", first_seen=day, attempts=1))
+    log("[每日認證] 深查 %d 支；Polygon %d 次" % (st["deep_done"], st["pg_calls"]))
+
+    # 6. 收盤口徑（只貼標籤、不送 TD；清單內用 Mongo D〔TD 日線〕免費核對）
+    cc = [s for s in syms if s in bars and close_caliber(days.get(s), bars[s])]
+    tdc = td_daily([s for s in cc if s in in_list], day) if td_daily is not None else {}
+    st["close_caliber"] = len(cc)
+    st["close_td"] = {"same": 0, "diff": 0, "missing": 0, "cold_unchecked": 0}
+    for s in cc:
+        y = days[s]
+        for L in ("15min", "1hour"):
+            if (s, L) in res:
+                add_reason(res[(s, L)], R_CLOSE, CAT_CLOSE)
+        if s not in in_list:
+            st["close_td"]["cold_unchecked"] += 1
+            continue
+        c = tdc.get(s)
+        if c is None:
+            st["close_td"]["missing"] += 1
+        elif px_eq(c, y["close"]):
+            st["close_td"]["same"] += 1
+        else:
+            st["close_td"]["diff"] += 1
+            r1 = res.get((s, "1d"))
+            if r1 is not None:
+                r1.update(status="investigating", basis="日線收盤 yahoo≠td", category=CAT2)
+            new_items.append(repair_item(s, asset.get(s), day, "1d", "", "close", "日線收盤 yahoo≠td", CAT2,
+                                         tier0_approx(y), day))
+    log("[每日認證] 收盤口徑 %d 支；清單內對 TD 日線：%s" % (len(cc), json.dumps(st["close_td"], ensure_ascii=False)))
 
     # 7. B：本地 h1（Yahoo 原生 60 分，不是 15 分合成）對 15 分合成小時線；已認證但不符 → 1 小時層改查證中
     h1 = up.get("h1")
@@ -462,21 +608,97 @@ def run(day, hf, pg, td, in_list, log, deadline, rnd):
                                check="h1_vs_15m")
     log("[每日認證] h1 核對 %d 支；與 15 分合成不符 %d 支（1 小時層改查證中）" % (st["h1_checked"], st["h1_mismatch"]))
 
+    # 8. 前一天重抓版的 15 分（清單外每天晚一天才有分時）：自洽＋Polygon 全市場日線（存檔，不再花調用）
+    prev_rows, fixed_ids = [], []
+    # 前一天＝交表 15 分裡早於當天的最近日期（重抓版就在同一份交表裡，不靠 dataset 上有沒有前一份交表）
+    pday = max([x for x in set(m_all["d"]) if x < day] or [None], key=lambda x: x or "")
+    st["prev_day"] = {"date": pday, "checked": 0, "certified": 0, "cat1": 0, "daily_bad": 0, "no_ref": 0,
+                      "close_caliber": 0}
+    pm = m_all[m_all["d"] == pday] if pday else m_all.iloc[0:0]
+    if pday and len(pm):
+        pref = load_ref(hf, pday)
+        pdays = {r["symbol"]: r for r in d_all[d_all["date"].astype(str).str[:10] == pday].to_dict("records")}
+        pbars = {}
+        for r in pm.to_dict("records"):
+            pbars.setdefault(r["symbol"], {})[r["k"]] = r
+        pcc = [s for s in pbars if close_caliber(pdays.get(s), pbars[s])]
+        ptdc = td_daily([s for s in pcc if s in in_list], pday) if (td_daily is not None and pcc) else {}
+        open_cat1 = {}
+        for r in load_repair(hf):
+            if r["status"] == "open" and r["date"] == pday and r["layer"] == "15min" and r["category"] == CAT1:
+                open_cat1.setdefault(r["symbol"], []).append(r)
+        for s, bb in sorted(pbars.items()):
+            y = pdays.get(s)
+            p = (pref or {}).get(pg_ticker(s))
+            st["prev_day"]["checked"] += 1
+            t0 = tier0_approx(y) if y is not None else False
+            if pref is None or y is None or p is None:
+                st["prev_day"]["no_ref"] += 1
+                row = dict(status="investigating", basis="前一天：沒有日線或 Polygon 參考", category="", reason="")
+            elif not day_ok(y, p):
+                st["prev_day"]["daily_bad"] += 1
+                row = dict(status="investigating", basis="前一天：日線 yahoo≠polygon（分時未認證）", category=CAT2,
+                           reason="")
+                new_items.append(repair_item(s, asset.get(s), pday, "1d", "", diff_fields(y, p), "日線 yahoo≠polygon",
+                                             CAT2, t0, day))
+            else:
+                hk = hl_exceed(y, bb)
+                for r in open_cat1.get(s, []):
+                    k = r["bar_time"][11:16]
+                    if k in bb and k not in hk:
+                        fixed_ids.append(r["id"])
+                if hk:
+                    st["prev_day"]["cat1"] += 1
+                    row = dict(status="investigating", basis="前一天：15 分高低超出日線（Polygon 15 分未查）",
+                               category=CAT1, reason=R_HL, note="" if t0 else "非第 0 層只標記")
+                    if t0:
+                        for k in hk:
+                            new_items.append(repair_item(s, asset.get(s), pday, "15min", k, bar_fields(y, bb[k]),
+                                                         R_HL, CAT1, t0, day))
+                else:
+                    st["prev_day"]["certified"] += 1
+                    row = dict(status="certified", basis="yahoo_self+polygon_daily（前一天重抓版）", category="",
+                               reason="")
+            if s in pcc:
+                st["prev_day"]["close_caliber"] += 1
+                add_reason(row, R_CLOSE, CAT_CLOSE)
+                c = ptdc.get(s)
+                if s in in_list and c is not None and not px_eq(c, y["close"]):
+                    row["note"] = (row.get("note", "") + "；日線收盤 yahoo≠td").strip("；")
+            for L in ("15min", "1hour"):
+                prev_rows.append(dict(symbol=s, date=pday, layer=L, timestamp="", status=row["status"],
+                                      basis=row["basis"], check="prev_day_recheck", rank=None,
+                                      note=row.get("note", ""), category=row.get("category", ""),
+                                      reason=row.get("reason", "")))
+    log("[每日認證] 前一天 15 分：%s" % json.dumps(st["prev_day"], ensure_ascii=False))
+
+    # 9. 待修清單（累積）
+    rl, added, closed = merge_repair(load_repair(hf), new_items, fixed_ids, day)
+    st["repair"] = {"added": added, "closed": closed, "open": sum(1 for r in rl if r["status"] == "open"),
+                    "total": len(rl)}
+    log("[每日認證] 待修清單：新增 %d、關閉 %d、未結 %d、累計 %d" % (added, closed, st["repair"]["open"], len(rl)))
+
     rows = []
     for (s, L), v in sorted(res.items()):
         rows.append(dict(symbol=s, date=day, layer=L, timestamp="", status=v["status"], basis=v["basis"],
-                         check=v.get("check", ""), rank=v.get("rank"), note=v.get("note", "")))
-    rows += rej_rows
-    cols = ["symbol", "date", "layer", "timestamp", "status", "basis", "check", "rank", "note"]
+                         check=v.get("check", ""), rank=v.get("rank"), note=v.get("note", ""),
+                         category=v.get("category", ""), reason=v.get("reason", "")))
+    rows += prev_rows
+    cols = ["symbol", "date", "layer", "timestamp", "status", "basis", "check", "rank", "note", "category", "reason"]
     df = pd.DataFrame(rows, columns=cols)
     qdf = pd.DataFrame(queue, columns=["symbol", "date", "rank", "reason", "first_seen", "attempts"])
+    rdf = pd.DataFrame(rl, columns=RL_COLS)
     cnt = {}
     for r in rows:
-        if not r["timestamp"]:
+        if r["date"] == day and not r["timestamp"]:
             cnt.setdefault(r["layer"], {}).setdefault(r["status"], 0)
             cnt[r["layer"]][r["status"]] += 1
-    return dict(result=df, queue=qdf, counts=cnt, stats=st, sample=sample, td_status=td_status, suspects=len(susp),
-                rejected_bars=sum(1 for r in rej_rows if r["layer"] == "15min"), in_list_suspects=sum(x["in_list"] for x in susp))
+    cats = {}
+    for r in rows:
+        if r["date"] == day and r["layer"] != "1hour" and r["category"]:
+            cats[r["category"]] = cats.get(r["category"], 0) + 1
+    return dict(result=df, queue=qdf, repair=rdf, counts=cnt, categories=cats, stats=st, suspects=len(susp),
+                rejected_bars=0, in_list_suspects=sum(x["in_list"] for x in susp))
 
 
 def et_yesterday(now=None):
@@ -522,43 +744,61 @@ def main():
         log("[每日認證] 試跑：交表%s（不打外部、不寫）" % ("可讀" if up is not None else "讀不到"))
         return 0 if up is not None else 1
     from courier.polygon import RawPolygon, has_key
-    from courier.twelvedata import RepairTD
     if not has_key():
         log("[每日認證] ❌ 沒有 POLYGON_KEY")
         return 1
     pg = RawPolygon(log)
-    td = RepairTD(log, allow_daily=False)
-    if not td.ready():
-        td = None
-        log("[每日認證] ⚠️ 沒有 TWELVE_KEY：不用第三家、不抽查")
-    # 2026-12-08：開跑前、結束後各查一次這把 TD 當日（UTC 日）已用多少，看是否被別的工作先用掉（每次查詢計 1）
-    td_usage_start = td.usage() if td is not None else None
-    log("[每日認證] TD 當日已用（開跑前）：%s" % td_usage_start)
+
+    def td_daily(symbols, day):
+        """2026-12-08 P1：清單內收盤口徑核對用 Mongo D（DC 每天抓的 TD 日線）收盤，不花 TD 額度。
+        Mongo D 是調整價：只取指定那一天；那天之後若有拆股，收盤會被換算而對不上 → 只會多一筆待查，不會誤認證。bars 陣列新到舊。"""
+        out = {}
+        if not symbols:
+            return out
+        mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+        try:
+            for s in symbols:
+                doc = mongo.find_one("StockData", "Bars", {"ticker": s, "period": "D"}, {"bars": {"$slice": 10}}) or {}
+                for b in doc.get("bars") or []:
+                    if str(b.get("t", ""))[:10] == day:
+                        out[s] = b.get("c")
+                        break
+        finally:
+            mongo.close_all()
+        return out
+
     t0 = time.monotonic()
-    out = run(a.date, hf, pg, td, in_list, log, t0 + a.deep_min * 60, random.Random(a.date))
-    td_usage_end = td.usage() if td is not None else None
-    log("[每日認證] TD 當日已用（結束後）：%s" % td_usage_end)
+    out = run(a.date, hf, pg, td_daily, in_list, log, t0 + a.deep_min * 60, random.Random(a.date))
     if out is None:
         log("[每日認證] ❌ 交表讀不到或 sha256 不符")
         return 1
     if out.get("not_ready"):
         return 0
-    rb, qb = to_parquet(out["result"]), to_parquet(out["queue"])
+    rb, qb, lb = to_parquet(out["result"]), to_parquet(out["queue"]), to_parquet(out["repair"])
+    lsha = hashlib.sha256(lb).hexdigest()
     man = {"date": a.date, "trial": True, "upload": "ok", "processed_at": now_iso(),
-           "minutes": round((time.monotonic() - t0) / 60, 1), "counts": out["counts"], "suspects": out["suspects"],
-           "in_list_suspects": out["in_list_suspects"], "rejected_bars": out["rejected_bars"],
-           "polygon_calls": out["stats"]["pg_calls"], "td_calls": out["stats"]["td_calls"],
-           "deep_done": out["stats"]["deep_done"], "td_sample": out["sample"],
-           "td_status": out.get("td_status"), "td_usage_start": td_usage_start, "td_usage_end": td_usage_end,
+           "minutes": round((time.monotonic() - t0) / 60, 1), "counts": out["counts"], "categories": out["categories"],
+           "suspects": out["suspects"], "in_list_suspects": out["in_list_suspects"],
+           "rejected_bars": out["rejected_bars"], "polygon_calls": out["stats"]["pg_calls"], "td_calls": 0,
+           "deep_done": out["stats"]["deep_done"], "close_caliber": out["stats"].get("close_caliber"),
+           "close_td": out["stats"].get("close_td"), "prev_day": out["stats"].get("prev_day"),
+           "repair": out["stats"].get("repair"), "repair_list_version": a.date, "repair_list_sha256": lsha,
            "h1_checked": out["stats"].get("h1_checked"), "h1_mismatch": out["stats"].get("h1_mismatch"),
-           "rules": "只給判定、不提供數值（2026-12-08 Jun）：Polygon＋TD 一致且與 Yahoo 不同＝rejected；量只判定（試跑版）",
+           "rules": ("只給判定、不提供數值（2026-12-08 Jun）；P1 起認證內不打 TD：第一類（高低超出日線）暫時不修、第 0 層進待修清單；"
+                     "收盤口徑只貼標籤（清單內對 Mongo D）；第二類（yahoo≠polygon）進待修清單；報價快照只認收盤、開高低暫定；"
+                     "第 0 層＝當日收盤≥5 且當日量≥100 萬（近似）"),
            "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest()}}
     hf.add(base + "/result.parquet", rb)
     hf.add(base + "/queue.parquet", qb)
     hf.add(base + "/manifest.json", json.dumps(man, ensure_ascii=False, indent=1))
+    hf.add(RL + "/repair_list.parquet", lb)
+    hf.add(RL + "/manifest.json", json.dumps({"version": a.date, "processed_at": now_iso(), "sha256": lsha,
+                                              "rows": len(out["repair"]), "repair": out["stats"].get("repair"),
+                                              "columns": RL_COLS, "deadline_days": REPAIR_DAYS},
+                                             ensure_ascii=False, indent=1))
     hf.flush(".", "daily_cert 試跑 %s" % a.date)
-    log("[每日認證] ✅ 已寫 %s：%s；剔除分時根數 %d；用時 %.1f 分" % (base, json.dumps(out["counts"], ensure_ascii=False),
-                                                         out["rejected_bars"], man["minutes"]))
+    log("[每日認證] ✅ 已寫 %s：%s；類別 %s；用時 %.1f 分" % (base, json.dumps(out["counts"], ensure_ascii=False),
+                                                     json.dumps(out["categories"], ensure_ascii=False), man["minutes"]))
     return 0
 
 
