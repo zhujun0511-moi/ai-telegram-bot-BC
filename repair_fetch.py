@@ -22,6 +22,12 @@ repair_fetch.py — 補抓站：常備的外部源補抓機制（2026-12-02，Ju
      in_sample5）、TD 方案限定項目的 poly_probe。比對留在 run，改讀 dataset 上的備份；備份還沒到就下次再比，不等。
      ➕ 同日稍後（Jun「同意 push」：Polygon 待辦清單＋工人）：`polygon` 指令與 repair_polygon.yml 取消，改為 run 把需要的
      Polygon 工作寫進 CommData.PolygonTasks（polygon_worker.request）並叫醒工人；比對讀清單工作的結果，用完 release。
+  6. ➕ 2026-12-09 P2（Jun「照範圍開工」；登記 MongoDB_Standard_v3「2026-12-09 新增登記」）：
+     - 新級別 15min（09:30～15:45 起點，一次請求日曆跨度 ≤250 天）。
+     - 抓前合併：開抓前把所有需求當前段的 pending 項目按（TD 代號×級別）合併日期重新切段（MergedTD），同段 TD 回應本次共用、
+       後面的項目不再花額度；各項目照舊寫自己的結果檔與狀態。
+     - 抓之前 repair_arbiter.prepare（快照＋從待修清單挑單進內部常駐需求 datacenter-cert_repair，priority 0、每天 ≤300），
+       抓之後 repair_arbiter.judge（評理寫 _repair_verdict）。內部需求不做 Polygon 備份核對。
 本機（數據中心窗口）指令：status、queue <job>（Jun 確認後）、close <job>（提出方收妥後刪 FetchJobs／FetchItems）。
 公開 repo：日誌只印數量，不印代號、不印價格。Python 3.9 相容。
 """
@@ -37,7 +43,7 @@ from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
 DB, JOBS, ITEMS, TICKETS = "CommData", "FetchJobs", "FetchItems", "Tickets"
-INTERVALS = ("1day", "5min")
+INTERVALS = ("1day", "5min", "15min")     # 15min：2026-12-09 P2 評理（Jun「照範圍開工」）
 SOURCES = ("td",)
 TD_CAP = 790                 # 2026-12-03 Jun 新時間表：補抓站 UTC 15:00 起把兩把剩下的用光，每把各留 10（手動查詢）。
                              # 以下為舊註解：每個額度日 TWELVE_KEY 當日用量（daily_usage；12-02 修，原誤讀 current_usage）上限。12-02 原 600；同日 Jun「照範圍改」DC 盤後改第二把優先、
@@ -46,8 +52,9 @@ TD_NIGHT = 950               # 估天數用（12-03 新時間表：平日兩把�
 STOP_UTC = (23, 30)          # 12-03：UTC 23:30 後不開始、不續抓（UTC 午夜額度重置，00:05 DC 盤後要用新一天的日常那把）
 USAGE_EVERY = 50             # 每幾次請求重查一次 /api_usage（查一次本身也計 1 個當日額度；12-02 由 20 改 50）
 USAGE_RETRY_S = 65           # 查用量失敗：等這麼久再查一次；仍查不到 → 當晚 TD 線停（保守，不再當成 0）
-TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）
-SPAN_DAYS = {"1day": 6000, "5min": 84}   # 一次請求的日曆天上限（5000 根以內）
+TD_5MIN_FROM = "2020-01-02"  # 12-01 實測 TD 5 分約從 2020-01 起（AAPL 2020-01-09 完整）；15 分沿用同一起點
+SPAN_DAYS = {"1day": 6000, "5min": 84, "15min": 250}   # 一次請求的日曆天上限（5000 根以內；15 分 26 根／天）
+INTRADAY_LAST = {"5min": "15:55", "15min": "15:45"}   # 分時只收常規時段（最後一根的起點）
 MONGO_CAP_MB = 400
 POLY_SAMPLE = 0.05           # 12-07 起由 SHADOW5_PCT 固定抽樣取代（保留常數供舊說明對照）
 SHADOW5_PCT = 5              # 12-07：FetchItems._id 的 sha1 取模 100 < 5 → 5 分抽樣（兩側算出同一批）
@@ -107,7 +114,7 @@ def validate_job(job):
 
 def validate_item(item, stage_names):
     if item.get("interval") not in INTERVALS:
-        return "interval 只能 1day／5min"
+        return "interval 只能 1day／5min／15min"
     if item.get("stage") not in stage_names:
         return "stage 不在 stages 裡"
     if not item.get("symbol"):
@@ -129,7 +136,7 @@ def fetch_symbol(item):
 def split_dates(item):
     """→ (可抓日期, 超出深度日期)。"""
     ds = sorted(set(str(x)[:10] for x in item.get("dates") or []))
-    if item.get("interval") == "5min":
+    if item.get("interval") in INTRADAY_LAST:
         return [x for x in ds if x >= TD_5MIN_FROM], [x for x in ds if x < TD_5MIN_FROM]
     return ds, []
 
@@ -153,6 +160,68 @@ def item_credits(item):
         return 0
     ok, _ = split_dates(item)
     return len(plan_chunks(item["interval"], ok)) if ok else 0
+
+
+# ── 2026-12-09 抓前合併（Jun「檢查目前需要抓的所有股票，如果有重複的，可以一次性完成」＋「照範圍開工」）──
+CHARGED = ("ok", "not_found", "error", "plan_restricted")   # TD 回這些狀態＝花掉 1 credit
+
+
+def merge_plan(items):
+    """所有要抓的項目（跨需求）→ {(TD 代號, 級別): [(起, 訖), ...]}：同支同級別的日期合併後重新切段。"""
+    dates = {}
+    for it in items:
+        sym = fetch_symbol(it)
+        if sym is None or it.get("interval") not in INTERVALS:
+            continue
+        ok, _ = split_dates(it)
+        if ok:
+            dates.setdefault((sym, it["interval"]), set()).update(ok)
+    return {k: plan_chunks(k[1], sorted(v)) for k, v in dates.items()}
+
+
+class MergedTD:
+    """包住補抓站的 TD：series(代號, 級別, 起, 訖) 先看合併計畫——蓋住這段的合併段只真的抓一次，本次執行內共用。
+    last_cost＝這次呼叫真的花掉的 credits（共用的為 0）；saved＝共用省下的請求數；real＝真的打出去的請求數。
+    quota_day 不快取（換把後重抓）。其餘屬性（usage／next_key／ready…）照原 TD。"""
+
+    def __init__(self, td, plan):
+        self.td, self.plan, self.cache = td, plan, {}
+        self.last_cost, self.saved, self.real = 0, 0, 0
+
+    def __getattr__(self, name):
+        if name == "td":
+            raise AttributeError(name)
+        return getattr(self.td, name)
+
+    def _get(self, sym, interval, a, b):
+        k = (sym, interval, a, b)
+        if k in self.cache:
+            self.saved += 1
+            return self.cache[k], 0
+        st, vals = self.td.series(sym, interval, a, b)
+        self.real += 1
+        if st != "quota_day":
+            self.cache[k] = (st, vals)
+        return (st, vals), (1 if st in CHARGED else 0)
+
+    def series(self, sym, interval, a, b):
+        chunks = [c for c in self.plan.get((sym, interval)) or [] if not (c[1] < a or c[0] > b)]
+        if not chunks or chunks[0][0] > a or chunks[-1][1] < b:   # 不在計畫裡或沒蓋全 → 照原樣抓這段
+            chunks = [(a, b)]
+        sts, vals, cost = [], [], 0
+        for ca, cb in chunks:
+            (st, v), c = self._get(sym, interval, ca, cb)
+            cost += c
+            if st == "quota_day":
+                self.last_cost = cost
+                return "quota_day", None
+            sts.append(st)
+            vals += list(v or [])
+        self.last_cost = cost
+        for s in ("plan_restricted", "error", "ok"):     # 有錯就整項隔晚重試（同原本逐段的行為）
+            if s in sts:
+                return s, (vals if s == "ok" else None)
+        return "not_found", None
 
 
 def estimate(job, items, now=None):
@@ -193,16 +262,16 @@ def active_stage(job):
 
 
 def parse_td(interval, values, want):
-    """TD values → (列, 拿到的日期)。只收 want 裡的日期；5 分只收 09:30～15:55 開始的 K。"""
+    """TD values → (列, 拿到的日期)。只收 want 裡的日期；5 分只收 09:30～15:55、15 分只收 09:30～15:45 開始的 K。"""
     want, rows, got = set(want), [], set()
     for v in values or []:
         ts = str(v.get("datetime") or "")
         day = ts[:10]
         if day not in want:
             continue
-        if interval == "5min":
+        if interval in INTRADAY_LAST:
             hm = ts[11:16]
-            if not ("09:30" <= hm <= "15:55"):
+            if not ("09:30" <= hm <= INTRADAY_LAST[interval]):
                 continue
             t = dt.datetime.fromisoformat(ts).replace(tzinfo=ET).isoformat()
         else:
@@ -463,7 +532,8 @@ def fetch_item(td, item, log):
     rows, got, credits, errored = [], set(), 0, False
     for a, b in plan_chunks(item["interval"], ok_dates):
         st, vals = td.series(sym, item["interval"], a, b)
-        credits += 1 if st in ("ok", "not_found", "error", "plan_restricted") else 0
+        # 12-09 抓前合併：共用到的段不再計 credits（MergedTD.last_cost＝這次真的花掉的）
+        credits += td.last_cost if isinstance(td, MergedTD) else (1 if st in CHARGED else 0)
         if st == "quota_day":
             return None, None, credits
         if st == "plan_restricted":
@@ -537,11 +607,20 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
     rnd = rnd or random.Random()
     now_fn = now_fn or (lambda: dt.datetime.now(ET))
     t0 = time.monotonic()
-    budget = Budget(td, log=log, sleep=getattr(td, "_sleep", time.sleep))
     stamp = now_fn().strftime("%Y%m%d_%H%M")
-    cmp_rows, summary = [], {"jobs": 0, "items": 0, "credits": 0, "ok": 0, "partial": 0, "missing": 0, "stopped": ""}
+    cmp_rows, summary = [], {"jobs": 0, "items": 0, "credits": 0, "ok": 0, "partial": 0, "missing": 0, "stopped": "",
+                             "merged_saved": 0, "requests": 0}
     jobs = sorted(mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}),
                   key=lambda j: (j.get("priority", 5), str(j.get("created_at"))))
+    # 12-09 抓前合併：所有需求當前段的 pending 項目，同支同級別的日期合併成一次請求（本次執行內共用）
+    want = []
+    for job in jobs:
+        i, act = active_stage(job)
+        if act == "run" and not validate_job(job):
+            want += list(mongo.find(DB, ITEMS, {"job": job["_id"], "stage": job["stages"][i]["name"], "status": "pending"},
+                                    {"symbol": 1, "td_symbol": 1, "interval": 1, "dates": 1}))
+    td = MergedTD(td, merge_plan(want))
+    budget = Budget(td, log=log, sleep=getattr(td, "_sleep", time.sleep))
     for job in jobs:
         if summary["stopped"]:
             break
@@ -587,7 +666,7 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                     st, rows, c = dict(status="missing", reason="bad_item", n_bars=0, credits=0, fetched_at=now_iso()), [], 0
                 else:
                     st, rows, c = fetch_item(td, it, log)
-                    if st is not None and st.get("reason") == "plan_restricted":
+                    if st is not None and st.get("reason") == "plan_restricted" and not job.get("internal"):
                         st["poly_probe"] = (poly_probe(pg, it, now_fn().date()) if pg is not None
                                             else {"status": "pending", "at": now_iso()})   # 12-07：由 polygon 指令補問
                 budget.spent(c)
@@ -638,6 +717,7 @@ def run_jobs(mongo, td, pg, hf, log, dry_run, budget_s, rnd=None, now_fn=None):
                     -(-left // TD_NIGHT) if left else 0))
     if cmp_rows:
         write_poly(hf, cmp_rows, now_fn().date().isoformat(), log)
+    summary["merged_saved"], summary["requests"] = td.saved, td.real
     return summary
 
 
@@ -756,7 +836,9 @@ def _read_parquet_rows(hf, path, cache):
 
 def _active_jobs(mongo):
     # 12-07：含 done——TD 全部抓完的需求在 close 之前仍要補備份、比對、清臨時檔（舊 run_shadow 漏了剛完成的需求）
-    return list(mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack", "done"]}}))
+    # 12-09：跳過內部需求（認證評理已有自己的 Polygon 參考，不重抓、不核對）
+    return [j for j in mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack", "done"]}})
+            if not j.get("internal")]
 
 
 def _shadow_state(job):
@@ -968,23 +1050,39 @@ def cmd_run(a):
     log("[補抓站] 日常那把：%s（最近交易日 %s DC 盤後%s）" % ("可用" if allow else "不用", d, "已完成" if allow else "未完成"))
     td = RepairTD(log, allow_daily=allow)
     budget_s = min(a.budget_min * 60, left)
+    repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
+    import repair_arbiter as RA
     if a.dry_run or not td.ready():
         if not td.ready():
             log("[補抓站] ⚠️ 沒有 TWELVE_KEY，只做預審")
+        RA.prepare(mongo, RawHF(write=False, repo=repo, written_by="BC repair_fetch（試跑）"), log, dry_run=True)
         q = sum(1 for _ in mongo.find(DB, JOBS, {"status": {"$in": ["queued", "running", "wait_ack"]}}, {"_id": 1}))
         log("[補抓站] 試跑結束：預審 %d 張；排隊中 %d 張（試跑不抓）" % (n, q))
         mongo.close_all()
         return 0
-    repo = keys.env_strip("HF_REPO_ID") or "zhujun0511-AI/ai-telegram-bot-dataset"
     hf = RawHF(write=True, repo=repo, written_by="BC repair_fetch")
+    # 12-09 P2 評理（Jun「照範圍開工」）：先快照＋從待修清單挑單（內部需求 datacenter-cert_repair，priority 0、每天 ≤300）
+    try:
+        prep = RA.prepare(mongo, hf, log)
+    except Exception as e:                             # 評理出錯不拖累其他需求的補抓；只記錯誤類型
+        hf.pending = []
+        prep = {}
+        log("[補抓站] ⚠️ 評理挑單失敗 %s，本次只抓其他需求" % type(e).__name__)
     # 12-07：run 不打 Polygon（Polygon 只由 repair_polygon.yml 在 polygon-key 排隊內抓）；比對讀 dataset 上的備份
     s = run_jobs(mongo, td, None, hf, log, False, budget_s)
+    log("[補抓站] 抓前合併：實際請求 %d 次、共用省下 %d 次" % (s["requests"], s["merged_saved"]))
+    try:
+        jd = RA.judge(mongo, hf, log)                  # 12-09：TD（＋Polygon 15 分）都到齊的項目評理，寫 _repair_verdict
+    except Exception as e:
+        hf.pending = []
+        jd = {}
+        log("[補抓站] ⚠️ 評理失敗 %s，下次再評" % type(e).__name__)
     sh = shadow_audit(mongo, hf, log)
     if sh["cmp_rows"]:
         write_poly(hf, sh["cmp_rows"], dt.datetime.now(ET).date().isoformat(), log)
     log("[補抓站] Polygon 備份比對：日線核對 %d 筆、5 分比對 %d 筆、探查寫回 %d 筆、清除 %d 件（沒到的下次再比）" % (
         sh["audited"], sh["audited5"], sh["probed"], sh["cleaned"]))
-    if request_polygon(mongo, log):                    # 12-07 Polygon 待辦清單：寫入後叫醒工人
+    if request_polygon(mongo, log) or prep.get("pg_tasks") or jd.get("pg_tasks"):   # 12-07 Polygon 待辦清單：寫入後叫醒工人
         import polygon_worker as PW
         PW.kick(log)
     if s["items"]:

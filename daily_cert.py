@@ -21,6 +21,8 @@ daily_cert.py — 每日上傳認證（2026-12-06，本地 ADR-086；Jun「照�
      前一天重抓版的 15 分（清單外晚一天才有）做自洽＋Polygon 全市場日線（讀已存參考檔，不再花調用）；
      待修清單 `_daily_result/_trial/_repair_list/repair_list.parquet`（累積、60 天期限；第一類只收第 0 層近似、第二類不分層；
      前一天重抓版已不再超出的第一類點自動關閉＝yahoo_fixed）。
+  ➕ 2026-12-09 P2（Jun「照範圍開工」）：TD 評理在補抓站（repair_arbiter.py）做，結果寫 `_repair_verdict/`；本程式每晚把評理結果
+     合併進待修清單（apply_verdicts：close→closed、outcome／td_file／outcome_detail），清單末尾加 td_file、outcome_detail 兩欄。
   7. 寫結果：result.parquet（代號×日×層；被剔除的分時根另列並帶 timestamp）、queue.parquet（查證中）、manifest.json。
 規則（Jun 12-06）：修正值兩家以上一致才給，basis 寫來源；只有 Polygon 一家只給判定。量只做判定、不做修正（試跑版）。
   ➕ 2026-12-08 Jun「改成只给判定」＋「照范围做」：**只給判定、不提供任何數值**（只用一家 Yahoo，Polygon／TD 只核對）。
@@ -252,7 +254,8 @@ RL = RES + "/_trial/_repair_list"     # 待修清單（累積；登記 MongoDB_S
 REPAIR_DAYS = 60
 TIER0_CLOSE, TIER0_VOL = 5.0, 1000000   # 第 0 層近似（當日收盤／當日量；本地正式定義＝20 日均量，名單待本地提供）
 RL_COLS = ["id", "symbol", "asset", "entity_id", "date", "layer", "bar_time", "fields", "reason", "category",
-           "tier0_approx", "first_seen", "deadline", "status", "attempts", "last_attempt", "outcome"]
+           "tier0_approx", "first_seen", "deadline", "status", "attempts", "last_attempt", "outcome",
+           "td_file", "outcome_detail"]      # 末兩欄：2026-12-09 P2 評理（MongoDB_Standard_v3「2026-12-09 新增登記」）
 
 
 def hl_exceed(day_row, bars):
@@ -313,7 +316,7 @@ def repair_item(symbol, asset, day, layer, k, fields, reason, category, tier0, t
                 entity_id="", date=day, layer=layer, bar_time=bar_time(day, k), fields=fields, reason=reason,
                 category=category, tier0_approx=bool(tier0), first_seen=today,
                 deadline=(fs + dt.timedelta(days=REPAIR_DAYS)).isoformat(), status="open", attempts=0,
-                last_attempt="", outcome="")
+                last_attempt="", outcome="", td_file="", outcome_detail="")
 
 
 def merge_repair(old, new, fixed_ids, today):
@@ -333,6 +336,27 @@ def merge_repair(old, new, fixed_ids, today):
             closed += 1
     rows = sorted(by.values(), key=lambda r: (r["date"], r["symbol"], r["layer"], r["bar_time"], r["category"]))
     return rows, added, closed
+
+
+def apply_verdicts(rows, verdicts):
+    """2026-12-09 P2：補抓站評理結果（_repair_verdict）合併進待修清單。同一筆評理只套一次（欄位已相同就不動）；
+    已結案的列不再改；close＝True → closed。回 (套用筆數, 因此結案筆數)。rows 就地更新。"""
+    by = {r["id"]: r for r in rows}
+    applied = closed = 0
+    for v in verdicts:
+        r = by.get(v.get("id"))
+        if r is None or r.get("status") != "open":
+            continue
+        new = dict(outcome=v.get("outcome") or "", td_file=v.get("td_file") or "",
+                   outcome_detail=v.get("reason") or v.get("detail") or "")
+        if all((r.get(k) or "") == x for k, x in new.items()):
+            continue
+        r.update(new, attempts=int(r.get("attempts") or 0) + 1, last_attempt=str(v.get("judged_at") or "")[:10])
+        applied += 1
+        if v.get("close"):
+            r["status"] = "closed"
+            closed += 1
+    return applied, closed
 
 
 def add_reason(row, reason, category=None):
@@ -391,7 +415,12 @@ def load_repair(hf):
         return []
     import pandas as pd
     df = pd.read_parquet(io.BytesIO(b))
-    return [{k: r.get(k) for k in RL_COLS} for r in df.to_dict("records")]
+    out = [{k: r.get(k) for k in RL_COLS} for r in df.to_dict("records")]
+    for r in out:                                   # 12-09 以前的清單沒有末兩欄
+        for k in ("td_file", "outcome_detail"):
+            if r.get(k) is None:
+                r[k] = ""
+    return out
 
 
 def load_ref(hf, day):
@@ -677,9 +706,17 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
 
     # 9. 待修清單（累積）
     rl, added, closed = merge_repair(load_repair(hf), new_items, fixed_ids, day)
-    st["repair"] = {"added": added, "closed": closed, "open": sum(1 for r in rl if r["status"] == "open"),
-                    "total": len(rl)}
-    log("[每日認證] 待修清單：新增 %d、關閉 %d、未結 %d、累計 %d" % (added, closed, st["repair"]["open"], len(rl)))
+    # 2026-12-09 P2：合併補抓站評理結果（_repair_verdict；待修清單仍只有本程式寫）
+    try:
+        import repair_arbiter as RA
+        v_applied, v_closed = apply_verdicts(rl, RA.load_verdicts(hf))
+    except Exception as e:                          # 讀不到評理結果不影響當晚認證；下晚再合併
+        v_applied = v_closed = 0
+        log("[每日認證] ⚠️ 評理結果合併失敗 %s，下晚再合併" % type(e).__name__)
+    st["repair"] = {"added": added, "closed": closed + v_closed, "open": sum(1 for r in rl if r["status"] == "open"),
+                    "total": len(rl), "verdicts_applied": v_applied, "verdicts_closed": v_closed}
+    log("[每日認證] 待修清單：新增 %d、關閉 %d（其中評理 %d）、未結 %d、累計 %d；套用評理 %d 筆" % (
+        added, closed + v_closed, v_closed, st["repair"]["open"], len(rl), v_applied))
 
     rows = []
     for (s, L), v in sorted(res.items()):

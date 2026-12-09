@@ -50,7 +50,9 @@ jobs:
         run: pip install pymongo requests pytz huggingface_hub pandas pyarrow
 
       - name: Offline tests
-        run: python tests/test_repair_fetch.py
+        run: |
+          python tests/test_repair_fetch.py
+          python tests/test_repair_arbiter.py   # 2026-12-09 P2 評理＋抓前合併
 
       - name: Run
         env:
