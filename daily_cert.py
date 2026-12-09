@@ -438,7 +438,10 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
             pdm = {(r["symbol"], str(r["date"])[:10]): r for r in prev["daily"].to_dict("records")}
             for r in d_all.to_dict("records"):
                 o = pdm.get((r["symbol"], str(r["date"])[:10]))
-                if o is not None and not daily_eq(r, o):
+                # 2026-12-09 Jun「照这个修」：前一版是報價快照（開高低暫定）→ 被重抓版取代是正常的，不比；只比價格、不比量（量屬口徑）
+                if o is None or str(o.get("source") or "") == "yahoo_quote":
+                    continue
+                if not bar_eq(r, o):
                     overlap_bad.add(r["symbol"])
     log("[每日認證] 前一天比對：%s；重疊日不符 %d 支" % (pday or "沒有前一天", len(overlap_bad)))
 

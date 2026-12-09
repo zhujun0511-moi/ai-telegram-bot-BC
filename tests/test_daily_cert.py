@@ -280,4 +280,22 @@ ok(rl4.loc[gid].status == "closed" and rl4.loc[gid].outcome == "yahoo_fixed" and
    "前一天重抓版已不再超出 → 待修點關閉")
 ok(("C1|%s|15min|10:00|第一類" % P4) in rl4.index and rl4.loc["C1|%s|15min|10:00|第一類" % P4].first_seen == D,
    "前一天新發現的第一類 → 首見日＝當晚")
+# ── 重疊日：前一版是報價快照 → 不比；只差量 → 不算不符（2026-12-09）──
+D0 = "2026-12-03"
+prevd = pd.DataFrame([dict(asset="stock", symbol="GOOD", date=D0, open=9, high=12, low=8, close=10, volume=1, source="yahoo_quote"),
+                      dict(asset="stock", symbol="VV", date=D0, open=10, high=11, low=9, close=10, volume=1, source="yahoo"),
+                      dict(asset="stock", symbol="HL", date=D0, open=10, high=11, low=9, close=10.5, volume=2600, source="yahoo")])
+f5 = dict(files)
+d5 = pd.concat([daily.assign(date=D0), daily], ignore_index=True)
+f5["%s/%s/daily.parquet" % (C.UP, D)] = pq(d5)
+f5["%s/%s/manifest.json" % (C.UP, D)] = json.dumps({"files": {n.split("/")[-1]: {"sha256": hashlib.sha256(f5["%s/%s/%s" % (C.UP, D, n.split("/")[-1])]).hexdigest()}
+    for n in ("daily.parquet", "m15.parquet", "h1.parquet")}}).encode("utf-8")
+pb = {"%s/%s/daily.parquet" % (C.UP, D0): pq(prevd), "%s/%s/m15.parquet" % (C.UP, D0): pq(m15.head(0)),
+      "%s/%s/h1.parquet" % (C.UP, D0): pq(m15.head(0))}
+pb["%s/%s/manifest.json" % (C.UP, D0)] = json.dumps(
+    {"files": {n.split("/")[-1]: {"sha256": hashlib.sha256(b).hexdigest()} for n, b in pb.items()}}).encode("utf-8")
+f5.update(pb)
+lines = []
+C.run(D, FakeHF(f5), FakePG(), None, set(), lines.append, time.monotonic() + 600, random.Random(1))
+ok(any("重疊日不符 1 支" in x for x in lines), "重疊日：快照被取代不算、只差量不算、價格不同（HL）才算")
 print("daily_cert 離線測試 %d 項通過" % N)
