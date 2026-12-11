@@ -359,7 +359,9 @@ pcache = "_polygon_cache/15min/BBB/%s_%s.parquet" % (D, D)
 HF.files[pcache] = pq(pd.DataFrame([dict(symbol="BBB", date=D, timestamp="%sT09:30:00-05:00" % D, volume=1, **YD)]))
 M.update_one("CommData", "PolygonTasks", {"_id": "aggs|15min|BBB|%s|%s" % (D, D)},
              {"$set": {"status": "done", "result": {"path": pcache, "n": 1}}})
+c0 = HF.commits
 jd = RA.judge(M, HF, log.append)
+check("2026-12-11 提交次數：評理檔 1 次＋釋放快取合併 1 次", HF.commits - c0 == 2 and not HF.pending, HF.commits - c0)
 v = {x["id"]: x for x in RA.load_verdicts(HF)}
 check("AAA：TD＝Yahoo → td_confirms_yahoo", v[rl[0]["id"]]["outcome"] == "td_confirms_yahoo", v)
 check("BBB：TD＝Polygon≠Yahoo → yahoo_wrong＋TD 檔", v[rl[1]["id"]]["outcome"] == "yahoo_wrong"

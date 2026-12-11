@@ -12,6 +12,9 @@ polygon_worker.py — Polygon 待辦清單＋工人（2026-12-07，Jun「給 pol
          aggs（個股一段 → _polygon_cache/<級別>/<代號>/<起>_<訖>.parquet）、probe（只記有沒有、有幾天）。
 請求方用完呼叫 release() 把自己劃掉；沒有請求方且已 done／failed → 刪工作（_polygon_cache 檔一併刪）。
 公開 repo：日誌只印數量，不印代號、不印價格。Polygon 只做比對／備份，不交付。Python 3.9 相容。
+2026-12-11（Jun「兩件都開工」）：HF dataset 每小時最多 128 次提交（雷區第四十五條）→ 不再每件提交一次，
+  改成累積 FLUSH_EVERY 件（或這一棒結束）合併一次提交；提交成功後才在 Mongo 標 done（提交失敗＝留 pending 下次重做、
+  這一棒停下且不接力）。release(flush=False) 讓請求方先收集刪除、最後自己一次提交。
 """
 import argparse
 import datetime as dt
@@ -27,6 +30,7 @@ GROUPED_REF = "_daily_ref/polygon_grouped"
 CHUNK_MIN = 60
 MAX_RELAYS = 20
 MAX_ATTEMPTS = 3
+FLUSH_EVERY = 50          # 2026-12-11：每 50 件合併一次提交（一棒 158 件＝4 次）
 LOOKBACK_DAYS = 10
 WORKFLOW = "polygon_worker.yml"
 SPAN = {"1day": (1, "day"), "1hour": (1, "hour"), "15min": (15, "minute"), "5min": (5, "minute"), "1min": (1, "minute")}
@@ -69,8 +73,9 @@ def get(mongo, tid):
     return mongo.find_one(DB, COL, {"_id": tid})
 
 
-def release(mongo, hf, tid, requester):
-    """請求方用完：劃掉自己；沒人要了且已 done／failed → 刪工作（_polygon_cache 檔一併刪，參考檔不刪）。回 True＝已刪。"""
+def release(mongo, hf, tid, requester, flush=True):
+    """請求方用完：劃掉自己；沒人要了且已 done／failed → 刪工作（_polygon_cache 檔一併刪，參考檔不刪）。回 True＝已刪。
+    2026-12-11：flush=False → 只把刪檔排進 hf.pending，由呼叫方最後一次提交（大量釋放時避免每件一個 commit）。"""
     mongo.update_one(DB, COL, {"_id": tid}, {"$pull": {"requesters": requester}})
     t = get(mongo, tid)
     if not t or t.get("type") != "task" or t.get("requesters") or t.get("status") not in ("done", "failed"):
@@ -78,7 +83,8 @@ def release(mongo, hf, tid, requester):
     p = (t.get("result") or {}).get("path")
     if p and p.startswith(CACHE + "/"):
         hf.delete(p)
-        hf.flush("polygon_worker", "release %s" % tid)
+        if flush:
+            hf.flush("polygon_worker", "release %s" % tid)
     mongo.delete_one(DB, COL, {"_id": tid})
     return True
 
@@ -161,8 +167,7 @@ def execute(t, pg, hf, today):
         if not rows:
             return "done", {"n": 0, "path": None, "status": j.get("status")}
         path = "%s/%s.parquet" % (GROUPED_REF, p["date"])
-        hf.add(path, to_parquet(rows, REF_COLS))
-        hf.flush("polygon_worker", "grouped %s %d 筆" % (p["date"], len(rows)))
+        hf.add(path, to_parquet(rows, REF_COLS))       # 2026-12-11：由 run_chunk 合併提交
         return "done", {"n": len(rows), "path": path}
     mult, span = SPAN[p["interval"]]
     if p["to"] >= today:
@@ -179,8 +184,7 @@ def execute(t, pg, hf, today):
     if not rows:
         return "done", {"n": 0, "path": None}
     path = cache_path(p)
-    hf.add(path, to_parquet(rows, CACHE_COLS))
-    hf.flush("polygon_worker", "aggs %d 列" % len(rows))
+    hf.add(path, to_parquet(rows, CACHE_COLS))         # 2026-12-11：由 run_chunk 合併提交
     return "done", {"n": len(rows), "path": path}
 
 
@@ -190,12 +194,37 @@ def pending(mongo):
     return ts
 
 
-def run_chunk(mongo, pg, hf, log, deadline, now_fn=None):
-    """整理＋切一塊做到 deadline。回 {generated, done, retry, failed, errors, left}。"""
+def run_chunk(mongo, pg, hf, log, deadline, now_fn=None, flush_every=FLUSH_EVERY):
+    """整理＋切一塊做到 deadline。回 {generated, done, retry, failed, errors, left, commits, flush_failed}。
+    2026-12-11：做完的先暫存，每 flush_every 件（及結束時）合併一次提交，提交成功才標 done。"""
     now_fn = now_fn or (lambda: dt.datetime.now(ET))
     now_et = now_fn()
     today = now_et.date().isoformat()
-    st = {"generated": expand_templates(mongo, now_et, log), "done": 0, "retry": 0, "failed": 0, "errors": 0, "left": 0}
+    st = {"generated": expand_templates(mongo, now_et, log), "done": 0, "retry": 0, "failed": 0, "errors": 0, "left": 0,
+          "commits": 0, "flush_failed": 0}
+    staged = []
+
+    def commit():
+        if not staged:
+            return True
+        try:
+            n = hf.flush("polygon_worker", "%d 件" % len(staged))
+        except Exception as e:
+            log("[Polygon 工人] ⚠️ 合併提交失敗（%s）：%d 件留待下次重做" % (type(e).__name__, len(staged)))
+            if isinstance(getattr(hf, "pending", None), list):
+                hf.pending.clear()
+            st["flush_failed"] += len(staged)
+            staged.clear()
+            return False
+        if n:
+            st["commits"] += 1
+        for tid, result in staged:
+            mongo.update_one(DB, COL, {"_id": tid}, {"$set": {"status": "done", "result": result,
+                                                              "done_at": now_iso(), "updated_at": now_iso()}})
+        st["done"] += len(staged)
+        staged.clear()
+        return True
+
     todo = pending(mongo)
     for i, t in enumerate(todo):
         if time.monotonic() > deadline:
@@ -214,9 +243,10 @@ def run_chunk(mongo, pg, hf, log, deadline, now_fn=None):
                 st["errors"] += 1
             mongo.update_one(DB, COL, {"_id": t["_id"]}, {"$set": sets})
             continue
-        mongo.update_one(DB, COL, {"_id": t["_id"]}, {"$set": {"status": "done", "result": result,
-                                                               "done_at": now_iso(), "updated_at": now_iso()}})
-        st["done"] += 1
+        staged.append((t["_id"], result))
+        if len(staged) >= flush_every and not commit():
+            break
+    commit()
     today_ok = [t for t in pending(mongo) if not _not_yet(t, today)]
     st["left"] = len(today_ok)
     st["waiting_today"] = len(pending(mongo)) - len(today_ok)
@@ -269,15 +299,16 @@ def main():
     today = dt.datetime.now(ET).date().isoformat()
     state = mongo.find_one("StockData", "System_State", {"id": "polygon_chain"}) or {}
     relays = int(state.get("relays", 0)) if state.get("date") == today else 0
-    relay = st["left"] > 0 and relay_allowed(state, today)
+    relay = st["left"] > 0 and relay_allowed(state, today) and not st["flush_failed"]   # 提交失敗（多半限速）不接力
     if relay:
         relays += 1
     mongo.update_one("StockData", "System_State", {"id": "polygon_chain"},
                      {"$set": {"id": "polygon_chain", "date": today, "relays": relays, "last_run": now_iso(),
                                "last_stats": st}}, upsert=True)
     mongo.close_all()
-    log("[Polygon 工人] 本棒：範本產生 %d、完成 %d、等明天以後 %d、重試中 %d、失敗 %d；剩 %d 件" % (
-        st["generated"], st["done"], st["waiting_today"], st["errors"], st["failed"], st["left"]))
+    log("[Polygon 工人] 本棒：範本產生 %d、完成 %d、等明天以後 %d、重試中 %d、失敗 %d；剩 %d 件；合併提交 %d 次%s" % (
+        st["generated"], st["done"], st["waiting_today"], st["errors"], st["failed"], st["left"], st["commits"],
+        "、提交失敗 %d 件（等排程重做）" % st["flush_failed"] if st["flush_failed"] else ""))
     if relay:
         kick(log)
         log("[Polygon 工人] 接力第 %d 棒" % relays)

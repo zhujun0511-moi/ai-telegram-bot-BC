@@ -519,9 +519,11 @@ def judge(mongo, hf, log, today=None):
         if it.get("status") == "pending" or not all(i in done or i not in rl for i in ids):
             continue
         for tid in it.get("pg_tasks") or []:
-            PW.release(mongo, hf, tid, "arbiter:%s" % it["_id"])
+            PW.release(mongo, hf, tid, "arbiter:%s" % it["_id"], flush=False)   # 2026-12-11：收集後一次提交
         mongo.delete_one(DB, ITEMS, {"_id": it["_id"]})
         out["deleted"] += 1
+    if getattr(hf, "pending", None):
+        hf.flush("repair_arbiter", "釋放 Polygon 快取 %d 檔" % len(hf.pending))   # 雷區第四十五條：一次提交
     log("[評理] 評理 %d 筆 %s；等輸入 %d 筆；刪已評完項目 %d" % (out["judged"], json.dumps(out["outcomes"], ensure_ascii=False),
                                                      out["waiting"], out["deleted"]))
     return out

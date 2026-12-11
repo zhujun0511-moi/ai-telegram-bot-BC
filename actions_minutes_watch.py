@@ -339,6 +339,82 @@ def freshness_section(mongo_client):
     return lines, alarm
 
 
+# ══ 2026-12-11 數據認證段（Jun「認證 補抓之類的情況合併進去」＋「兩件都開工」）══════════════
+# 只用 GitHub runs＋Mongo（本 workflow 沒有 HF 權杖、workflow 不動）；公開日誌：只印數量與需求簡稱，不印代號、不印價格。
+CERT_REPO = os.getenv("GITHUB_REPOSITORY") or "zhujun0511-moi/ai-telegram-bot-BC"
+CERT_WF = (("每日認證", "Daily Cert"), ("補抓站", "Repair Fetch"), ("Polygon 工人", "Polygon Worker"))
+CERT_STALE_H = 26          # 超過這麼久沒有一次執行＝沒跑（三者都是每天至少一次）
+CERT_JOB = "datacenter-cert_repair"
+
+
+def _et(iso):
+    from zoneinfo import ZoneInfo
+    return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York"))
+
+
+def _short_job(jid):
+    return str(jid).split("fetch_request-")[-1]
+
+
+def cert_section(_mc, runs=None, now=None):
+    """回 (lines, alarm)。runs＝GitHub run 清單（新到舊；None＝即時讀近 2 天）。"""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if runs is None:
+        runs = list(GH.iter_runs(CERT_REPO, (now - dt.timedelta(days=2)).date()))
+    lines, alarm = [], False
+    for label, prefix in CERT_WF:
+        mine = [r for r in runs if str(r.get("name") or "").startswith(prefix)]
+        if not mine:
+            lines.append(f"🔴 {label}：近 2 天沒有執行紀錄")
+            alarm = True
+            continue
+        r = mine[0]
+        t = _et(r.get("created_at"))
+        concl = r.get("conclusion") or r.get("status") or "?"
+        mark = {"success": "✅", "failure": "🔴", "cancelled": "⚠️"}.get(concl, "⏳")
+        age_h = (now - t.astimezone(dt.timezone.utc)).total_seconds() / 3600
+        txt = f"{mark} {label}：最近一次 {t:%m-%d %H:%M} ET {concl}"
+        fails = sum(1 for x in mine if (now - _et(x["created_at"]).astimezone(dt.timezone.utc)).total_seconds() < 86400
+                    and x.get("conclusion") == "failure")
+        if fails:
+            txt += f"（近 24 小時失敗 {fails} 次）"
+            if mark == "✅":
+                txt = "⚠️" + txt[1:]
+        if concl == "failure" or fails:
+            alarm = True
+        if age_h > CERT_STALE_H:
+            txt += f"｜⚠️ 已 {age_h:.0f} 小時沒跑"
+            alarm = True
+        lines.append(txt)
+    # 補抓站需求：評理（內部）＋其他進行中的需求
+    cnt = {}
+    for d in M.find("CommData", "FetchItems", {}, {"job": 1, "status": 1}):
+        k = (d.get("job"), d.get("status"))
+        cnt[k] = cnt.get(k, 0) + 1
+    cj_pend = cnt.get((CERT_JOB, "pending"), 0)
+    cj_wait = sum(v for (j, s), v in cnt.items() if j == CERT_JOB and s != "pending")
+    lines.append(f"評理：待抓 {cj_pend} 項、已抓等評理 {cj_wait} 項")
+    for j in M.find("CommData", "FetchJobs", {"status": "running", "internal": {"$ne": True}}, {"_id": 1}):
+        left = cnt.get((j["_id"], "pending"), 0)
+        lines.append(f"補抓需求 {_short_job(j['_id'])}：剩 {left} 筆")
+    # Polygon 工人
+    pc = {}
+    for d in M.find("CommData", "PolygonTasks", {"type": "task"}, {"status": 1}):
+        pc[d.get("status")] = pc.get(d.get("status"), 0) + 1
+    stt = (M.find_one("StockData", "System_State", {"id": "polygon_chain"}) or {}).get("last_stats") or {}
+    ptxt = f"Polygon 待辦：未做 {pc.get('pending', 0)}、失敗 {pc.get('failed', 0)}"
+    if stt:
+        ptxt += f"｜上一棒完成 {stt.get('done', 0)}、合併提交 {stt.get('commits', '-')} 次"
+        if stt.get("flush_failed"):
+            ptxt += f"、⚠️ 提交失敗 {stt['flush_failed']} 件"
+    if pc.get("failed") or stt.get("flush_failed"):
+        ptxt = "🔴 " + ptxt
+        alarm = True
+    lines.append(ptxt)
+    lines.append("（待修清單、評理分布在 dataset，本報告讀不到；看每日認證／補抓站日誌）")
+    return lines, alarm
+
+
 def main() -> int:
     if not GH.has_token():
         print("❌ GH_TOKEN 未設定，無法查詢")
@@ -433,7 +509,7 @@ def main() -> int:
         try:
             _mc = None   # 2026-10-16：連線在門內（courier.mongo），這裡不再持有用戶端
             for title, fn in (("資料新鮮度", freshness_section), ("GCP VM", gcp_section),
-                              ("Mongo Atlas", mongo_section)):
+                              ("Mongo Atlas", mongo_section), ("數據認證", cert_section)):
                 try:
                     sec, alarm = fn(_mc)
                 except Exception as e:

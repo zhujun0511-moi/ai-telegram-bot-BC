@@ -103,13 +103,23 @@ class FakeHF:
     def read_bytes(self, p):
         return self.files.get(p)
 
+    commits = 0
+    fail = False
+
     def flush(self, *a):
+        if not self.pending:
+            return 0
+        if self.fail:
+            raise RuntimeError("429")
+        self.commits += 1
+        n = len(self.pending)
         for p, b in self.pending:
             if b is None:
                 self.files.pop(p, None)
             else:
                 self.files[p] = b
         self.pending = []
+        return n
 
 
 class FakePG:
@@ -211,4 +221,29 @@ ok(W.occurrences(tpl, early) == [], "還沒到 at_et 不產生")
 ok(W.occurrences({"every": "daily", "at_et": "00:00", "lookback_days": 10}, NOW)[0] == "2026-11-29",
    "沒產生過：最多往回 10 天")
 ok(W.fill({"date": "{date}", "x": 1}, "2026-12-08") == {"date": "2026-12-08", "x": 1}, "fill")
+
+# ── 2026-12-11 合併提交：每 N 件一次；提交失敗留 pending、不標 done；release(flush=False) 不自己提交 ──
+M5, H5 = FakeMongo(), FakeHF()
+for i in range(7):
+    W.request(M5, "aggs", {"interval": "15min", "symbol": "S%d" % i, "from": "2026-12-01", "to": "2026-12-01"}, 1,
+              "arbiter:I%d" % i, NOW)
+s5 = W.run_chunk(M5, FakePG(), H5, log.append, time.monotonic() + 60, now_fn=lambda: NOW, flush_every=3)
+ok(s5["done"] == 7 and s5["commits"] == 3 and H5.commits == 3 and len(H5.files) == 7, ("7 件 3 次提交", s5, H5.commits))
+s5b = W.run_chunk(M5, FakePG(), FakeHF(), log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+ok(s5b["done"] == 0 and s5b["commits"] == 0, "沒事做不提交")
+H5.commits = 0
+for i in range(7):
+    W.release(M5, H5, "aggs|15min|S%d|2026-12-01|2026-12-01" % i, "arbiter:I%d" % i, flush=False)
+ok(H5.commits == 0 and len(H5.pending) == 7 and W.get(M5, "aggs|15min|S0|2026-12-01|2026-12-01") is None,
+   "release(flush=False)：只排刪除、不提交")
+H5.flush()
+ok(H5.commits == 1 and not H5.files, "呼叫方一次提交刪光")
+M6, H6 = FakeMongo(), FakeHF()
+H6.fail = True
+for i in range(4):
+    W.request(M6, "aggs", {"interval": "15min", "symbol": "T%d" % i, "from": "2026-12-01", "to": "2026-12-01"}, 1, "x", NOW)
+s6 = W.run_chunk(M6, FakePG(), H6, log.append, time.monotonic() + 60, now_fn=lambda: NOW, flush_every=2)
+ok(s6["done"] == 0 and s6["flush_failed"] == 2 and not H6.pending and
+   all(W.get(M6, "aggs|15min|T%d|2026-12-01|2026-12-01" % i)["status"] == "pending" for i in range(4)),
+   ("提交失敗：不標 done、停下、留 pending", s6))
 print("polygon_worker 離線測試 %d 項通過" % N)
