@@ -196,6 +196,16 @@ ok(c1.bar_time == "2026-12-04T10:00:00-05:00" and c1.fields == "high" and c1.dea
 ok(rl[rl.symbol == "DBAD"].iloc[0].fields == "close" and list(rl.columns) == C.RL_COLS, "日線不符欄位、欄位順序")
 ok(not ({"open", "high", "low", "close", "volume"} & set(rl.columns)), "待修清單不含價格")
 ok(out["categories"] == {"第二類": 3, "第一類": 1, "收盤口徑": 3}, "類別統計（當天、1 小時層不重算）")
+# 2026-12-11 Polygon 偏差 bar 參考檔
+pf = out["polyref"]
+ok(list(pf.columns) == C.PREF_COLS and set(pf.id) <= ids and set(pf.source) == {"polygon"}, "參考檔欄位、只收待修項目")
+hl = pf[pf.id == "HL|%s|15min|10:00|第二類" % D]
+ok(len(hl) == 1 and hl.iloc[0].timestamp == "%sT10:00:00-05:00" % D and hl.iloc[0].layer == "15min", "15 分偏差給那根")
+ok(all(pf[pf.layer == "1d"].timestamp == ""), "日線偏差給日線、無時間")
+ok(C.polyref_rows([dict(id="X|%s|15min|10:00|第二類" % D, symbol="X", date=D, layer="15min",
+                        bar_time="%sT10:00:00-05:00" % D)], D, {}, {"X": {}}) == [], "Polygon 沒那根就不寫")
+ok(C.polyref_rows([dict(id="Y|2026-12-03|1d||第二類", symbol="Y", date="2026-12-03", layer="1d", bar_time="")], D,
+                  {"Y": {"open": 1}}, {}) == [], "前一天的項目不寫")
 # 合併：既有列不動、新列加入、修好的關閉
 old = [dict(c1.to_dict(), first_seen="2026-11-01", attempts=2)]
 mr, add_n, cl_n = C.merge_repair(old, out["repair"].to_dict("records"), [], D)

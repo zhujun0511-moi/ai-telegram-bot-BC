@@ -303,6 +303,34 @@ def tier0_approx(y):
         return False
 
 
+PREF_COLS = ["id", "symbol", "polygon_ticker", "date", "layer", "timestamp", "open", "high", "low", "close", "volume",
+             "source"]   # 2026-12-11 Polygon 偏差 bar 參考檔（MongoDB_Standard_v3「2026-12-11 新增登記」）
+
+
+def polyref_rows(items, day, pgd, pg15):
+    """2026-12-11（Jun「認證時有偏差把 poly 的偏差 bar 一併送上，最小 15 分」）：當天進待修清單的項目 → 對應 Polygon bar。
+    日線→全市場日線那列；15 分→深查抓到的那根（沒有就不寫）。前一天的項目不寫。pgd＝{polygon_ticker: bar}，pg15＝{symbol: {HH:MM: bar}}。"""
+    out, seen = [], set()
+    for it in items:
+        if it["date"] != day or it["id"] in seen:
+            continue
+        tk = pg_ticker(it["symbol"])
+        if it["layer"] == "1d":
+            b, ts = pgd.get(tk), ""
+        elif it["layer"] == "15min":
+            k = str(it.get("bar_time") or "")[11:16]
+            b, ts = (pg15.get(it["symbol"]) or {}).get(k), it.get("bar_time") or ""
+        else:
+            continue
+        if not b:
+            continue
+        seen.add(it["id"])
+        out.append(dict(id=it["id"], symbol=it["symbol"], polygon_ticker=tk, date=day, layer=it["layer"], timestamp=ts,
+                        open=b.get("open"), high=b.get("high"), low=b.get("low"), close=b.get("close"),
+                        volume=b.get("volume"), source="polygon"))
+    return out
+
+
 def bar_time(day, k):
     """'YYYY-MM-DD' + 'HH:MM' → 美東帶時區 ISO；k 空＝日線，回 ''。"""
     if not k:
@@ -531,6 +559,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
     # 5. 深查（只用 Polygon 15 分；2026-12-08 P1 起認證內不打 TD）
     st = {"pg_calls": 1 if g is not None else 0, "td_calls": 0, "deep_done": 0}
     queue = []
+    pg15 = {}                                   # 2026-12-11：深查抓到的 Polygon 15 分，給偏差 bar 參考檔
     for rank, x in enumerate(susp, 1):
         s = x["symbol"]
         if time.monotonic() > deadline:
@@ -546,6 +575,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
         j = pg.aggs_raw(tk, 15, "minute", day, day)
         st["pg_calls"] += 1
         pgb = regular_bars((j or {}).get("results"), day)
+        pg15[s] = pgb
         mine = dict(bars.get(s, {}))
         st["deep_done"] += 1
         t0 = tier0_approx(y) if y is not None else False
@@ -737,7 +767,8 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
     for r in rows:
         if r["date"] == day and r["layer"] != "1hour" and r["category"]:
             cats[r["category"]] = cats.get(r["category"], 0) + 1
-    return dict(result=df, queue=qdf, repair=rdf, counts=cnt, categories=cats, stats=st, suspects=len(susp),
+    pref = pd.DataFrame(polyref_rows(new_items, day, pgd, pg15), columns=PREF_COLS)
+    return dict(result=df, queue=qdf, repair=rdf, polyref=pref, counts=cnt, categories=cats, stats=st, suspects=len(susp),
                 rejected_bars=0, in_list_suspects=sum(x["in_list"] for x in susp))
 
 
@@ -815,6 +846,7 @@ def main():
     if out.get("not_ready"):
         return 0
     rb, qb, lb = to_parquet(out["result"]), to_parquet(out["queue"]), to_parquet(out["repair"])
+    pb = to_parquet(out["polyref"])            # 2026-12-11 Polygon 偏差 bar 參考檔
     lsha = hashlib.sha256(lb).hexdigest()
     man = {"date": a.date, "trial": True, "upload": "ok", "processed_at": now_iso(),
            "minutes": round((time.monotonic() - t0) / 60, 1), "counts": out["counts"], "categories": out["categories"],
@@ -826,10 +858,14 @@ def main():
            "h1_checked": out["stats"].get("h1_checked"), "h1_mismatch": out["stats"].get("h1_mismatch"),
            "rules": ("只給判定、不提供數值（2026-12-08 Jun）；P1 起認證內不打 TD：第一類（高低超出日線）暫時不修、第 0 層進待修清單；"
                      "收盤口徑只貼標籤（清單內對 Mongo D）；第二類（yahoo≠polygon）進待修清單；報價快照只認收盤、開高低暫定；"
-                     "第 0 層＝當日收盤≥5 且當日量≥100 萬（近似）"),
-           "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest()}}
+                     "第 0 層＝當日收盤≥5 且當日量≥100 萬（近似）；2026-12-11 起附 polygon_ref.parquet＝偏差點的 Polygon bar"
+                     "（Polygon 沒有預設地位、是一把尺：尺對就用、不對就捨棄，Jun 12-11）"),
+           "polygon_ref_rows": len(out["polyref"]),
+           "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest(),
+                     "polygon_ref.parquet": hashlib.sha256(pb).hexdigest()}}
     hf.add(base + "/result.parquet", rb)
     hf.add(base + "/queue.parquet", qb)
+    hf.add(base + "/polygon_ref.parquet", pb)
     hf.add(base + "/manifest.json", json.dumps(man, ensure_ascii=False, indent=1))
     hf.add(RL + "/repair_list.parquet", lb)
     hf.add(RL + "/manifest.json", json.dumps({"version": a.date, "processed_at": now_iso(), "sha256": lsha,
@@ -837,8 +873,9 @@ def main():
                                               "columns": RL_COLS, "deadline_days": REPAIR_DAYS},
                                              ensure_ascii=False, indent=1))
     hf.flush(".", "daily_cert 試跑 %s" % a.date)
-    log("[每日認證] ✅ 已寫 %s：%s；類別 %s；用時 %.1f 分" % (base, json.dumps(out["counts"], ensure_ascii=False),
-                                                     json.dumps(out["categories"], ensure_ascii=False), man["minutes"]))
+    log("[每日認證] ✅ 已寫 %s：%s；類別 %s；Polygon 偏差參考 %d 列；用時 %.1f 分" % (
+        base, json.dumps(out["counts"], ensure_ascii=False), json.dumps(out["categories"], ensure_ascii=False),
+        len(out["polyref"]), man["minutes"]))
     return 0
 
 

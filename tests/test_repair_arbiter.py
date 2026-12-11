@@ -335,6 +335,7 @@ rl = [DC.repair_item("AAA", "stock", D, "1d", "", "open", "日線 yahoo≠polygo
       DC.repair_item("BBB", "stock", D, "15min", "09:30", "ohlc", "15 分 yahoo≠polygon", DC.CAT2, True, "2026-12-09"),
       DC.repair_item("CCC", "stock", "2026-12-08", "15min", "10:00", "high", DC.R_HL, DC.CAT1, True, "2026-12-09")]
 HF.files[DC.RL + "/repair_list.parquet"] = pq(pd.DataFrame(rl, columns=DC.RL_COLS))
+BASE_FILES = dict(HF.files)        # 2026-12-11 參考檔情境用
 log = []
 pr = RA.prepare(M, HF, log.append, today=dt.date(2026, 12, 9))
 its = {d["_id"]: d for d in M.find("CommData", "FetchItems")}
@@ -376,6 +377,24 @@ check("每日認證合併：AAA 結案、BBB 未結", st2["AAA"]["status"] == "c
 RA.prepare(M, HF, log.append, today=dt.date(2026, 12, 10))
 check("評過的不再排", not list(M.find("CommData", "FetchItems")))
 check("已無未評理問題點的日期快照刪除（CCC 仍等 45 天 → 保留）", "%s/%s.parquet" % (RA.SNAP, D) in HF.files)
+
+# ══ D. 2026-12-11 認證當晚留了 Polygon 偏差 bar → 評理不排 Polygon 工作、當天評完 ══════════
+HF2, M2 = FakeHF(), FakeMongo()
+HF2.files = dict(BASE_FILES)
+HF2.files[RA.polyref_path(D)] = pq(pd.DataFrame([dict(id=rl[1]["id"], symbol="BBB", polygon_ticker="BBB", date=D,
+                                                       layer="15min", timestamp="%sT09:30:00-05:00" % D, volume=100,
+                                                       source="polygon", **YD)], columns=DC.PREF_COLS))
+pr3 = RA.prepare(M2, HF2, log.append, today=dt.date(2026, 12, 9))
+its3 = {d["_id"]: d for d in M2.find("CommData", "FetchItems")}
+check("有參考檔 → BBB 不排 Polygon 工作", its3["cert|2026-12-09|BBB|15min"]["pg_tasks"] == [] and pr3["pg_ref"] == 1
+      and not list(M2.find("CommData", "PolygonTasks")), pr3)
+RF.run_jobs(M2, FakeTD({"AAA": [D], "BBB": [D]}), None, HF2, log.append, False, 0, now_fn=NOW)
+jd3 = RA.judge(M2, HF2, log.append)
+v3 = {x["id"]: x for x in RA.load_verdicts(HF2)}
+check("當天就評完兩筆（不等 Polygon 工人）", jd3["judged"] == 2 and jd3["waiting"] == 0, jd3)
+check("BBB：參考檔 Polygon＝TD≠Yahoo → yahoo_wrong", v3[rl[1]["id"]]["outcome"] == "yahoo_wrong", v3)
+check("參考檔不被評理刪除", RA.polyref_path(D) in HF2.files)
+check("日誌不印代號", not any("AAA" in x or "BBB" in x for x in log), log)
 
 print("\n通過 %d、失敗 %d" % (len(PASS), len(FAIL)))
 sys.exit(1 if FAIL else 0)

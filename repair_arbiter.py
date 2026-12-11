@@ -255,6 +255,18 @@ def load_snapshot(hf, day, cache):
     return cache[day]
 
 
+def polyref_path(day):
+    return "%s/_trial/%s/polygon_ref.parquet" % (DC.RES, day)
+
+
+def load_polyref(hf, day, cache):
+    """2026-12-11：每日認證當晚寫的 Polygon 偏差 bar 參考檔 → {id: row}；沒有回 {}。"""
+    if day not in cache:
+        df = _df(hf, polyref_path(day))
+        cache[day] = {} if df is None else {r["id"]: r for r in df.to_dict("records")}
+    return cache[day]
+
+
 def halted_symbols(hf, day, cache):
     if day not in cache:
         txt = hf.read("%s/%s/%s.csv" % (HALTS, day[:4], day))
@@ -370,7 +382,7 @@ def prepare(mongo, hf, log, dry_run=False, today=None):
     import polygon_worker as PW
     import repair_fetch as RF
     today = today or dt.datetime.now(ET).date()
-    out = {"snap": 0, "enqueued": 0, "credits": 0, "pg_tasks": 0, "waiting": 0, "no_snapshot": 0}
+    out = {"snap": 0, "enqueued": 0, "credits": 0, "pg_tasks": 0, "waiting": 0, "no_snapshot": 0, "pg_ref": 0}
     rl = DC.load_repair(hf)
     if not rl:
         log("[評理] 待修清單是空的")
@@ -394,10 +406,17 @@ def prepare(mongo, hf, log, dry_run=False, today=None):
     if dry_run or not items:
         return out
     cat = {r["id"]: r["category"] for r in rl}
+    rday = {r["id"]: str(r["date"])[:10] for r in rl}
+    rcache = {}
     for it in items:
         tasks = []
         if it["interval"] == "15min" and any(cat.get(i) == DC.CAT2 for i in it["repair_ids"]):
             for d in it["dates"]:
+                need = [i for i in it["repair_ids"] if cat.get(i) == DC.CAT2 and rday.get(i) == d]
+                ref = load_polyref(hf, d, rcache)
+                if need and all(i in ref for i in need):     # 2026-12-11：認證當晚已留 Polygon 偏差 bar → 不再排工作
+                    out["pg_ref"] += 1
+                    continue
                 tasks.append(PW.request(mongo, "aggs", {"interval": "15min", "symbol": DC.pg_ticker(it["symbol"]),
                                                         "from": d, "to": d}, PG_PRIORITY, "arbiter:%s" % it["_id"]))
         it["pg_tasks"] = tasks
@@ -406,7 +425,7 @@ def prepare(mongo, hf, log, dry_run=False, today=None):
                          upsert=True)
     mongo.update_one(DB, JOBS, {"_id": JOB_ID}, {"$set": {"status": "running", "stages.0.status": "running",
                                                           "updated_at": now_iso()}})
-    log("[評理] 已寫 %d 項（Polygon 15 分工作 %d 件）" % (len(items), out["pg_tasks"]))
+    log("[評理] 已寫 %d 項（Polygon 15 分工作 %d 件；改用認證參考 %d 天次）" % (len(items), out["pg_tasks"], out["pg_ref"]))
     return out
 
 
@@ -435,6 +454,7 @@ def judge(mongo, hf, log, today=None):
         for i in it.get("repair_ids") or []:
             by_id.setdefault(i, []).append(it)
     tcache, scache, hcache, pcache, new = {}, {}, {}, {}, []
+    rcache = {}
 
     def pg_ready(it):
         for tid in it.get("pg_tasks") or []:
@@ -483,7 +503,9 @@ def judge(mongo, hf, log, today=None):
         elif r["layer"] == "1d":
             o = vote(y, p, td1, quote, r.get("reason"), halted)
         else:
-            pb = pg_bars(it15, day) if it15 else None
+            ref15 = {hm(x["timestamp"]): x for x in load_polyref(hf, day, rcache).values()
+                     if x["symbol"] == r["symbol"] and x["layer"] == "15min"}
+            pb = ref15 if rid in load_polyref(hf, day, rcache) else (pg_bars(it15, day) if it15 else None)   # 2026-12-11 先讀參考檔
             if tb.get(k) is None:
                 o = ("td_missing", "代號對不上（TD 查無）", "TD 無此根", False)
             elif not pb or pb.get(k) is None:
