@@ -32,8 +32,11 @@ CRON_EDT, CRON_EST = "0 11 * * 2-6", "0 12 * * 2-6"   # 美東 07:00：夏令 UT
 NEW_LISTING_TYPES = ("CS", "OS", "ADRC", "GDR", "ETF", "ETN", "ETV", "ETS")
 SNAP_COLS = ["ticker", "name", "type", "primary_exchange", "cik", "composite_figi", "share_class_figi", "list_date"]
 EVENT_COLS = ["_id", "detected", "kind", "symbol", "new_symbol", "entity", "name", "type", "exchange_old", "exchange_new",
-              "effective", "scope", "confidence", "split_from", "split_to"]
-KINDS = ("new_listing", "delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused", "split_announced")
+              "effective", "scope", "confidence", "split_from", "split_to", "prev_symbol", "prev_to"]
+KINDS = ("new_listing", "relisted", "delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused",
+         "split_announced")
+# 2026-12-12（本地端工單 RITR／NLST／AGXI；Jun「照範圍開工」）：relisted＝新出現代號的實體在身份表已下市、沒有未結束的段
+IDENTITY_BASE = "_catalog/identity/v6"
 
 
 # ══ 純函數（tests/test_listing_events.py）══════════════════════════
@@ -138,7 +141,50 @@ def event(detected, kind, symbol, row, scope, **kw):
          "exchange_new": kw.get("exchange_new", ""), "effective": kw.get("effective", ""), "scope": scope,
          "confidence": kw.get("confidence", "high"), "split_from": kw.get("split_from", ""), "split_to": kw.get("split_to", ""),
          "evidence": kw.get("evidence") or {k: row.get(k) for k in SNAP_COLS + ["delisted_utc", "market", "active"] if row.get(k) is not None}}
+    for k in ("prev_symbol", "prev_to"):           # 2026-12-12 只有 relisted 帶
+        if k in kw:
+            d[k] = kw[k]
     return d
+
+
+def relisted_info(entity, ents, segs):
+    """2026-12-12 純函數：實體在身份表存在、active=0、且所有 polygon／mpq 段都已結束 → {prev_symbol, prev_to}；否則 None。
+    ents＝{entity_id: active 字串}；segs＝{entity_id: [(symbol, to)…]}（已套附件）。NAME: 實體不判。"""
+    if not entity or entity.startswith("NAME:") or str(ents.get(entity, "")) != "0":
+        return None
+    ss = segs.get(entity) or []
+    if not ss or any(not to for _, to in ss):
+        return None
+    sym, to = max(ss, key=lambda x: x[1])
+    return {"prev_symbol": sym, "prev_to": to}
+
+
+def load_identity(read, files):
+    """身份表 v6＋已發布附件（依 p 號）→ (ents, segs)。read＝路徑→文字；files＝dataset 檔案清單。"""
+    def rows(t):
+        return list(csv.DictReader(io.StringIO(t or "")))
+    ents = {r["entity_id"]: r.get("active", "") for r in rows(read(IDENTITY_BASE + "/entities.csv"))}
+    idr = rows(read(IDENTITY_BASE + "/identity.csv"))
+    pat = re.compile(r"^%s/patches/p(\d+)/manifest\.json$" % re.escape(IDENTITY_BASE))
+    nums = sorted({int(m.group(1)) for f in files for m in [pat.match(f)] if m})
+    key = lambda r: (r["entity_id"], r["source"], r["symbol"], r["from"])
+    for n in nums:
+        base = "%s/patches/p%d/" % (IDENTITY_BASE, n)
+        for p in rows(read(base + "entities_patch.csv") if (base + "entities_patch.csv") in files else ""):
+            ents[p["entity_id"]] = p.get("active", "")
+        for p in rows(read(base + "identity_patch.csv") if (base + "identity_patch.csv") in files else ""):
+            a = p.get("action")
+            if a == "add":
+                idr.append(p)
+            elif a in ("set_to", "set_from"):
+                for r in idr:
+                    if key(r) == key(p):
+                        r["to" if a == "set_to" else "from"] = p.get("to") or ""
+    segs = {}
+    for r in idr:
+        if r.get("source") in ("polygon", "mpq"):
+            segs.setdefault(r["entity_id"], []).append((r["symbol"], r.get("to") or ""))
+    return ents, segs
 
 
 def prune_query(today):
@@ -178,16 +224,17 @@ def message(today, events, first_run):
     for e in events:
         by.setdefault(e["kind"], []).append(e)
     lab = {"delisted": "下市", "suspected_delisted": "疑似下市", "market_changed": "換市場", "renamed": "改名",
-           "ticker_reused": "代號易主", "split_announced": "拆股公告", "new_listing": "新上市"}
+           "ticker_reused": "代號易主", "split_announced": "拆股公告", "new_listing": "新上市", "relisted": "重新上市"}
     lines = ["📋 上市事件（%s 美東）" % today]
     if first_run:
         lines.append("首次執行：只存現役總表，明天起比對新上市／下市／改名。")
     lines.append("｜".join("%s %d" % (lab[k], len(by.get(k, []))) for k in KINDS))
-    for k in ("delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused", "split_announced"):
+    for k in ("relisted", "delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused", "split_announced"):
         for e in by.get(k, []):
             extra = {"renamed": "→ %s" % e["new_symbol"], "market_changed": "%s→%s" % (e["exchange_old"] or "?", e["exchange_new"] or "?"),
                      "delisted": "下市日 %s" % e["effective"], "split_announced": "%s 生效 %s:%s" % (e["effective"], e["split_from"], e["split_to"]),
-                     "suspected_delisted": "明天再確認", "ticker_reused": "換了一家公司"}.get(k, "")
+                     "suspected_delisted": "明天再確認", "ticker_reused": "換了一家公司",
+                     "relisted": "原 %s、%s 結束" % (e.get("prev_symbol") or e["symbol"], e.get("prev_to") or "?")}.get(k, "")
             lines.append("• %s %s %s（%s）" % (lab[k], e["symbol"], extra, e["scope"]))
     nl = [e for e in by.get("new_listing", []) if e["type"] in ("CS", "OS", "ADRC", "GDR")]
     if nl:
@@ -215,14 +262,21 @@ def _lookup(raw, t):
     return {"active": act, "inactive": [r for r in ina if r.get("ticker") == t]}
 
 
-def _scope(mongo, hf):
+def _scope(mongo, hf, all_out=None):
+    """all_out（2026-12-12）：傳入 dict 則另填 syms／ents＝名冊含已下市列的代號與實體（relisted 判範圍用）。"""
     cfg = mongo.find_one("StockData", "Configs", {"type": "ticker_lists"}, {"full_set": 1}) or {}
     dc = {norm(t) for t in (cfg.get("full_set") or [])}
     vers = sorted({int(m.group(1)) for p in hf.list_files() for m in [re.match(r"_catalog/symbols/v(\d+)/mpq\.csv$", p)] if m})
     syms, ents = set(), set()
+    if all_out is not None:
+        all_out.update(syms=set(), ents=set())
     if vers:
         for r in parse_csv(hf.read("_catalog/symbols/v%d/mpq.csv" % vers[-1])):
             s = r.get("mpq_symbol") or ""
+            if all_out is not None:
+                all_out["syms"].add(norm(s.upper().replace("-DELISTED", "")))
+                if (r.get("entity_id") or "") and not r["entity_id"].startswith("MPQ:"):
+                    all_out["ents"].add(r["entity_id"])
             if (r.get("delisted") or "").strip() or s.upper().endswith("-DELISTED"):
                 continue
             syms.add(norm(s))
@@ -249,7 +303,8 @@ def run(dry_run=False, log=print):
         log("今天（%s）的事件已寫過，排程重跑跳過（不打 Polygon、不重複通知）" % today)
         return 0
 
-    dc, local_syms, local_ents, symv = _scope(mongo, hf)
+    allsc = {}
+    dc, local_syms, local_ents, symv = _scope(mongo, hf, allsc)
     scope_syms = dc | local_syms
     log("清單：DC %d 支＋本地端總表 %d 代號／%d 實體（名冊 v%s）" % (len(dc), len(local_syms), len(local_ents), symv))
     sc = lambda sym, ent: ("dc_list" if norm(sym) in dc else "local_universe") if in_scope(sym, ent, scope_syms, local_ents) else None
@@ -268,10 +323,27 @@ def run(dry_run=False, log=print):
     if not first_run:
         prev = {r["ticker"]: r for r in parse_csv(hf.read("%s/snapshots/%s.csv" % (PREFIX, prev_day)))}
         dfr = diff_snapshots(prev, cur)
+        try:                                        # 2026-12-12：身份表判重新上市；讀不到整批退回 new_listing
+            ients, isegs = load_identity(hf.read, files)
+        except Exception as e:
+            ients, isegs = {}, {}
+            log("⚠️ 身份表讀取失敗（%s），新出現代號一律報新上市" % type(e).__name__)
+        n_rel = 0
         for t in dfr["appeared"]:
             if cur[t].get("type") in NEW_LISTING_TYPES:
+                ent = entity_of(cur[t])
+                info = relisted_info(ent, ients, isegs)
+                if info:
+                    s = ("dc_list" if norm(t) in dc else
+                         "local_universe" if (norm(t) in allsc.get("syms", set()) or ent in allsc.get("ents", set())
+                                              or norm(info["prev_symbol"]) in allsc.get("syms", set())) else "market")
+                    events.append(event(today, "relisted", t, cur[t], s, effective=cur[t].get("list_date") or "",
+                                        exchange_new=cur[t].get("primary_exchange") or "", **info))
+                    n_rel += 1
+                    continue
                 events.append(event(today, "new_listing", t, cur[t], sc(t, entity_of(cur[t])) or "market",
                                     effective=cur[t].get("list_date") or "", exchange_new=cur[t].get("primary_exchange") or ""))
+        log("身份表：實體 %d、重新上市 %d" % (len(ients), n_rel))
         for old, new in dfr["renamed"]:
             s = sc(old, entity_of(prev[old])) or sc(new, entity_of(cur[new]))
             if s:

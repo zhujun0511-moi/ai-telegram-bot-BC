@@ -95,5 +95,37 @@ m = L.message("2026-11-24", [e, L.event("2026-11-24", "new_listing", "ANT", R("A
 check("通知列出改名與新上市", "改名 INDV → SUPN" in m and "ANT" in m, m)
 check("首次執行有說明", "首次執行" in L.message("2026-11-24", [], True))
 
+# ── 2026-12-12 重新上市（RITR／NLST／AGXI）──
+B = L.IDENTITY_BASE
+FILES = {
+    B + "/entities.csv": "entity_id,name,type,active\nCIK:0001951229,Reitar,CS,0\nFIGI:A1,Athena,CS,0\nFIGI:LIVE,Live,CS,1\n"
+                         "FIGI:OPEN,Open,CS,0\nFIGI:P4,Was,CS,0\n",
+    B + "/identity.csv": "entity_id,source,symbol,from,to,evidence,note,table_version,asset\n"
+                         "CIK:0001951229,polygon,RITR,,2026-09-17,polygon,,6,\nCIK:0001951229,mpq,RITR,2024-08-23,2026-09-17,x,,6,stock\n"
+                         "FIGI:A1,polygon,ATEK,,2024-12-11,polygon,,6,\nFIGI:LIVE,polygon,LIV,,,polygon,,6,\n"
+                         "FIGI:OPEN,polygon,OPN,,2020-01-01,polygon,,6,\nFIGI:OPEN,mpq,OPN,2020-01-01,,x,,6,stock\n"
+                         "FIGI:P4,polygon,OLD,,2025-01-01,polygon,,6,\n",
+    B + "/patches/p1/manifest.json": "{}",
+    B + "/patches/p1/entities_patch.csv": "action,entity_id,name,type,active,patch\nupdate,FIGI:P4,Back,CS,1,p1\n",
+    B + "/patches/p1/identity_patch.csv": "action,entity_id,source,symbol,from,to,evidence,note,table_version,asset,patch\n"
+                                          "add,FIGI:P4,polygon,NEW,2026-01-01,,x,,6,,p1\n",
+}
+ie, isg = L.load_identity(FILES.get, set(FILES))
+check("重新上市：CIK 實體已下市、段全結束 → 舊代號與結束日", L.relisted_info("CIK:0001951229", ie, isg)
+      == {"prev_symbol": "RITR", "prev_to": "2026-09-17"}, L.relisted_info("CIK:0001951229", ie, isg))
+check("重新上市換代號：附舊代號（ATEK→AGXI）", (L.relisted_info("FIGI:A1", ie, isg) or {}).get("prev_symbol") == "ATEK")
+check("現役實體不算", L.relisted_info("FIGI:LIVE", ie, isg) is None)
+check("還有未結束的段不算", L.relisted_info("FIGI:OPEN", ie, isg) is None)
+check("附件已改回現役（p 號套用）不算", L.relisted_info("FIGI:P4", ie, isg) is None and ie["FIGI:P4"] == "1")
+check("身份表沒有／NAME: 不算", L.relisted_info("FIGI:ZZ", ie, isg) is None and L.relisted_info("NAME:X", ie, isg) is None)
+ev = L.event("2026-12-09", "relisted", "RITR", {"name": "Reitar", "cik": "1951229", "type": "CS"}, "local_universe",
+             prev_symbol="RITR", prev_to="2026-09-17", exchange_new="XNAS")
+check("relisted 事件：_id、entity、舊代號欄", ev["_id"] == "2026-12-09-relisted-RITR" and ev["entity"] == "CIK:0001951229"
+      and ev["prev_to"] == "2026-09-17", ev)
+check("其他事件不帶 prev 欄", "prev_symbol" not in L.event("2026-12-09", "new_listing", "X", {"type": "CS"}, "market"))
+m2 = L.message("2026-12-09", [ev], False)
+check("通知列出重新上市", "重新上市 RITR 原 RITR、2026-09-17 結束" in m2 and "重新上市 1" in m2, m2)
+check("事件 CSV 有 prev 欄", "prev_symbol,prev_to" in L.to_csv(L.EVENT_COLS, [ev]).splitlines()[0])
+
 print("\n通過 %d／失敗 %d" % (len(PASS), len(FAIL)))
 sys.exit(1 if FAIL else 0)
