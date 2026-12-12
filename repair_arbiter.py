@@ -398,9 +398,10 @@ def prepare(mongo, hf, log, dry_run=False, today=None):
     snap_syms = {d: set(v.get("symbols") or []) for d, v in (man.get("dates") or {}).items()}
     ready = [r for r in cands if r["symbol"] in snap_syms.get(str(r["date"])[:10], set())]
     out["no_snapshot"] = len(cands) - len(ready)
+    out["candidates"] = len(cands)
     asset = {r["symbol"]: r.get("asset") or "" for r in rl}
     items, taken, credits = plan_items(ready, pend, DAILY_CAP, today, asset)
-    out.update(enqueued=len(taken), credits=credits, waiting=len(ready) - len(taken))
+    out.update(enqueued=len(taken), credits=credits, waiting=len(ready) - len(taken), items=len(items))
     log("[評理] 挑單：到期候選 %d 列（無快照 %d）；今天排 %d 列→%d 項、約 %d credits（未抓完 %d）；排不下 %d 列明天再排" % (
         len(cands), out["no_snapshot"], len(taken), len(items), credits, pend, out["waiting"]))
     if dry_run or not items:
@@ -549,6 +550,15 @@ def judge(mongo, hf, log, today=None):
     log("[評理] 評理 %d 筆 %s；等輸入 %d 筆；刪已評完項目 %d" % (out["judged"], json.dumps(out["outcomes"], ensure_ascii=False),
                                                      out["waiting"], out["deleted"]))
     return out
+
+
+def arbiter_state(at, prep, jd):
+    """2026-12-12 健康報告用摘要（MongoDB_Standard_v3「2026-12-12 新增登記」）：只放計數，不放代號、價格。"""
+    pk = ("candidates", "enqueued", "items", "credits", "waiting", "pg_tasks", "pg_ref", "error")
+    jk = ("judged", "outcomes", "waiting", "deleted", "error")
+    return {"id": "repair_arbiter", "last_run_at": at,
+            "prepare": {k: prep[k] for k in pk if k in (prep or {})},
+            "judge": {k: jd[k] for k in jk if k in (jd or {})}}
 
 
 def cmd_status(a):

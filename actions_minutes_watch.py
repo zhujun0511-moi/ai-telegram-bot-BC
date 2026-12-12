@@ -411,7 +411,52 @@ def cert_section(_mc, runs=None, now=None):
         ptxt = "🔴 " + ptxt
         alarm = True
     lines.append(ptxt)
-    lines.append("（待修清單、評理分布在 dataset，本報告讀不到；看每日認證／補抓站日誌）")
+    sl, sa = cert_state_lines(M.find_one("StockData", "System_State", {"id": "daily_cert"}),
+                              M.find_one("StockData", "System_State", {"id": "repair_arbiter"}))
+    lines += sl
+    return lines, alarm or sa
+
+
+def _hm(iso):
+    """美東 ISO 字串 → 'MM-DD HH:MM'；格式不對原樣回。"""
+    s = str(iso or "")
+    return "%s %s" % (s[5:10], s[11:16]) if len(s) >= 16 else (s or "?")
+
+
+def _kv(d):
+    return "、".join("%s %s" % (k, v) for k, v in sorted((d or {}).items(), key=lambda x: -(x[1] or 0)
+                                                      if isinstance(x[1], (int, float)) else 0)) or "無"
+
+
+def cert_state_lines(dc, ra):
+    """2026-12-12：讀認證／評理寫進 System_State 的數量摘要 → (lines, alarm)。只有計數，不含代號、價格。"""
+    lines, alarm = [], False
+    if not dc:
+        lines.append("每日認證摘要：還沒有紀錄（新代碼首跑後才有）")
+    else:
+        ok = dc.get("last_ok") or {}
+        if dc.get("last_status") == "not_yet":
+            lines.append("⚠️ 每日認證：%s 的表本地尚未交（最近一次 %s 檢查；最後成功 %s）" % (
+                dc.get("last_date"), _hm(dc.get("last_run_at")), ok.get("date") or "無"))
+        if ok:
+            rp = ok.get("repair") or {}
+            lines.append("每日認證 %s：Polygon 偏差參考 %s 列；類別 %s" % (
+                ok.get("date"), ok.get("polygon_ref_rows", "-"), _kv(ok.get("categories"))))
+            lines.append("待修清單：未結 %s／累計 %s（當晚新增 %s、關閉 %s、套用評理 %s）" % (
+                rp.get("open", "-"), rp.get("total", "-"), rp.get("added", "-"), rp.get("closed", "-"),
+                rp.get("verdicts_applied", "-")))
+    if not ra:
+        lines.append("評理摘要：還沒有紀錄（新代碼首跑後才有）")
+    else:
+        pr, jd = ra.get("prepare") or {}, ra.get("judge") or {}
+        lines.append("評理 %s：排 %s 項、約 %s credits、Polygon 工作 %s 件、改用認證參考 %s 天次、排不下 %s 列" % (
+            _hm(ra.get("last_run_at")), pr.get("items", "-"), pr.get("credits", "-"), pr.get("pg_tasks", "-"),
+            pr.get("pg_ref", "-"), pr.get("waiting", "-")))
+        lines.append("評理結果 %s 筆（%s）；等輸入 %s 筆" % (jd.get("judged", "-"), _kv(jd.get("outcomes")),
+                                                     jd.get("waiting", "-")))
+        if pr.get("error") or jd.get("error"):
+            lines.append("🔴 評理出錯：挑單 %s、評理 %s" % (pr.get("error") or "無", jd.get("error") or "無"))
+            alarm = True
     return lines, alarm
 
 

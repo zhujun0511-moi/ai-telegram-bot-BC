@@ -68,4 +68,24 @@ ok(alarm and any(x.startswith("🔴 補抓站") for x in lines), "最近一次�
 A.M = FM(items, jobs, [{"status": "failed"}], {"last_stats": {"done": 3, "flush_failed": 2}})
 lines, alarm = A.cert_section(None, runs=good, now=NOW)
 ok(alarm and any(x.startswith("🔴 Polygon 待辦") and "提交失敗 2 件" in x and "失敗 1" in x for x in lines), lines)
+# ── 2026-12-12 數量摘要（System_State daily_cert／repair_arbiter）──
+import daily_cert as DCm      # noqa: E402
+import repair_arbiter as RAm  # noqa: E402
+man = {"minutes": 3.2, "counts": {"1day": {"ok": 500}}, "categories": {"c2": 7, "c1": 3}, "polygon_ref_rows": 12,
+       "repair": {"added": 10, "closed": 4, "open": 840, "total": 1300, "verdicts_applied": 6, "verdicts_closed": 4}}
+dcd = DCm.cert_state("ok", "2026-12-11", "2026-12-12T00:09:00-05:00", man)
+ok(dcd["last_status"] == "ok" and dcd["last_ok"]["polygon_ref_rows"] == 12 and dcd["last_ok"]["repair"]["open"] == 840, dcd)
+ny = DCm.cert_state("not_yet", "2026-12-11", "2026-12-12T03:07:00-05:00")
+ok("last_ok" not in ny and ny["last_status"] == "not_yet", "not_yet 不覆寫 last_ok（$set 只動有的欄）")
+ra = RAm.arbiter_state("2026-12-12T10:20:00-05:00",
+                       {"candidates": 18, "items": 13, "credits": 13, "waiting": 0, "pg_tasks": 8, "pg_ref": 0, "snap": 1},
+                       {"judged": 354, "outcomes": {"td_confirms_yahoo": 274, "yahoo_wrong": 64}, "waiting": 13, "deleted": 161})
+ok("snap" not in ra["prepare"] and ra["judge"]["judged"] == 354, ra)
+L, al = A.cert_state_lines(dict(ny, last_ok=dcd["last_ok"]), ra)
+t = "\n".join(L)
+ok(not al and "⚠️ 每日認證：2026-12-11 的表本地尚未交" in t and "最後成功 2026-12-11" in t, t)
+ok("待修清單：未結 840／累計 1300（當晚新增 10、關閉 4、套用評理 6）" in t and "Polygon 偏差參考 12 列" in t, t)
+ok("評理 12-12 10:20：排 13 項" in t and "Polygon 工作 8 件、改用認證參考 0 天次" in t and "td_confirms_yahoo 274" in t, t)
+L, al = A.cert_state_lines(None, RAm.arbiter_state("x", {"error": "KeyError"}, {}))
+ok(al and any(x.startswith("🔴 評理出錯：挑單 KeyError") for x in L) and "還沒有紀錄" in L[0], L)
 print("health cert_section 離線測試 %d 項通過" % N)

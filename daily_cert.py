@@ -58,6 +58,16 @@ def now_iso():
     return dt.datetime.now(ET).isoformat(timespec="seconds")
 
 
+def cert_state(status, day, at, man=None):
+    """2026-12-12 健康報告用摘要（MongoDB_Standard_v3「2026-12-12 新增登記」）：只放計數與日期，不放代號、價格。"""
+    d = {"id": "daily_cert", "last_run_at": at, "last_date": day, "last_status": status}
+    if status == "ok" and man:
+        d["last_ok"] = {"date": day, "at": at, "minutes": man.get("minutes"), "counts": man.get("counts") or {},
+                        "categories": man.get("categories") or {}, "polygon_ref_rows": man.get("polygon_ref_rows"),
+                        "repair": man.get("repair") or {}}
+    return d
+
+
 # ══ 純函數（離線可測）═══════════════════════════════════════════════
 
 def px_eq(a, b):
@@ -804,11 +814,27 @@ def main():
     in_list = set((cfg[0].get("full_set") if cfg else None) or [])
     log("[每日認證] 清單 %d 支" % len(in_list))
     base = "%s/_trial/%s" % (RES, a.date)
+
+    def save_state(status, man=None):
+        """2026-12-12：摘要寫 Mongo 給健康報告；寫失敗只記日誌，不影響認證。"""
+        if a.dry_run:
+            return
+        try:
+            mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+            mongo.update_one("StockData", "System_State", {"id": "daily_cert"},
+                             {"$set": cert_state(status, a.date, now_iso(), man)}, upsert=True)
+        except Exception as e:
+            log("[每日認證] ⚠️ 摘要寫 Mongo 失敗 %s" % type(e).__name__)
+        finally:
+            mongo.close_all()
+
     if not hf.read("%s/%s/manifest.json" % (UP, a.date)):
         log("[每日認證] not_yet：本地尚未交表，本次不做（保底排程會再看）")
+        save_state("not_yet")
         return 0
     if not a.dry_run and hf.read(base + "/manifest.json"):
         log("[每日認證] 當天已有結果，不重跑")
+        save_state("already_done")
         return 0
     if a.dry_run:
         up = load_upload(hf, a.date, log)
@@ -876,6 +902,7 @@ def main():
     log("[每日認證] ✅ 已寫 %s：%s；類別 %s；Polygon 偏差參考 %d 列；用時 %.1f 分" % (
         base, json.dumps(out["counts"], ensure_ascii=False), json.dumps(out["categories"], ensure_ascii=False),
         len(out["polyref"]), man["minutes"]))
+    save_state("ok", man)
     return 0
 
 

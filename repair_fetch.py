@@ -1066,7 +1066,7 @@ def cmd_run(a):
         prep = RA.prepare(mongo, hf, log)
     except Exception as e:                             # 評理出錯不拖累其他需求的補抓；只記錯誤類型
         hf.pending = []
-        prep = {}
+        prep = {"error": type(e).__name__}
         log("[補抓站] ⚠️ 評理挑單失敗 %s，本次只抓其他需求" % type(e).__name__)
     # 12-07：run 不打 Polygon（Polygon 只由 repair_polygon.yml 在 polygon-key 排隊內抓）；比對讀 dataset 上的備份
     s = run_jobs(mongo, td, None, hf, log, False, budget_s)
@@ -1075,8 +1075,13 @@ def cmd_run(a):
         jd = RA.judge(mongo, hf, log)                  # 12-09：TD（＋Polygon 15 分）都到齊的項目評理，寫 _repair_verdict
     except Exception as e:
         hf.pending = []
-        jd = {}
+        jd = {"error": type(e).__name__}
         log("[補抓站] ⚠️ 評理失敗 %s，下次再評" % type(e).__name__)
+    try:                                               # 2026-12-12：評理摘要（只計數）寫 Mongo 給健康報告
+        mongo.update_one("StockData", "System_State", {"id": "repair_arbiter"},
+                         {"$set": RA.arbiter_state(now_iso(), prep, jd)}, upsert=True)
+    except Exception as e:
+        log("[補抓站] ⚠️ 評理摘要寫 Mongo 失敗 %s" % type(e).__name__)
     sh = shadow_audit(mongo, hf, log)
     if sh["cmp_rows"]:
         write_poly(hf, sh["cmp_rows"], dt.datetime.now(ET).date().isoformat(), log)
