@@ -7,12 +7,14 @@ name: Daily Cert (每日上傳認證)
 # 2026-12-12 Jun「照範圍開工」（本地端工單 local-spec_request-daily_cert-2026-12-12-1）：不給日期＝排程模式——
 #   有交表、沒結果或重傳的日子（2026-12-07 起、往前 35 天內）從舊到新每次認證一天（完整深查），還有剩就自己排下一棒
 #   （每天上限 40 棒）；目標日沒交表留 _daily_result/_trial/_skipped/<日>.json。登記 MongoDB_Standard_v3「2026-12-12 新增登記之二」。
+# 2026-12-13 Jun「兩件都做」：排程改每天（原週二～六）——週五晚～週一補交的表不用等到週二；週末目標日不算未交，只補積壓。
+#   cron-job.org 同步改每天（Jun 自己改）。
 # 公開 repo：日誌只印數量，不印代號、不印價格。
 on:
   schedule:
-    - cron: "37 0 * * 2-6"   # 美東 00:37（GitHub 2026-03 起支援時區，夏令時自動跟）
+    - cron: "37 0 * * *"     # 美東 00:37（GitHub 2026-03 起支援時區，夏令時自動跟）；12-13 起每天
       timezone: "America/New_York"
-    - cron: "7 3 * * 2-6"    # 美東 03:07 保底
+    - cron: "7 3 * * *"      # 美東 03:07 保底；12-13 起每天
       timezone: "America/New_York"
   workflow_dispatch:
     inputs:
