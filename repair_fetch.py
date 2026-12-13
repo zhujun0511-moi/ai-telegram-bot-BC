@@ -59,6 +59,7 @@ MONGO_CAP_MB = 400
 POLY_SAMPLE = 0.05           # 12-07 起由 SHADOW5_PCT 固定抽樣取代（保留常數供舊說明對照）
 SHADOW5_PCT = 5              # 12-07：FetchItems._id 的 sha1 取模 100 < 5 → 5 分抽樣（兩側算出同一批）
 POLY_DAYS = 730
+REPAIR_DUE = "23:00"   # 2026-12-13 三級排隊：補抓站日線備份 grouped／5 分抽樣 aggs＝L1，due_by 美東 23:00；probe＝L2
 FLUSH_ITEMS = 150
 MAX_ATTEMPTS = 3             # TD 回非「查無資料」錯誤時，最多跑幾晚
 RESULT_PREFIX = "_repair/results"
@@ -864,7 +865,7 @@ def request_polygon(mongo, log, now_fn=None):
                 continue
             need |= set(shadow_dates(it, cut))
         for d in sorted(need - done - cleaned - {x for x, c in failed.items() if c >= SHADOW_MAX_FAIL}):
-            PW.request(mongo, "grouped", {"date": d}, 2, "repair:%s" % jid)
+            PW.request(mongo, "grouped", {"date": d}, PW.L1, "repair:%s" % jid, due_by=PW.due_at(REPAIR_DUE))
             n += 1
         for it in mongo.find(DB, ITEMS, {"job": jid, "interval": "5min"},
                              {"symbol": 1, "td_symbol": 1, "dates": 1, "interval": 1, "shadow5": 1, "cmp5": 1}):
@@ -876,8 +877,8 @@ def request_polygon(mongo, log, now_fn=None):
                 mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"cmp5": {"status": "out_of_range", "n": 0,
                                                                                      "at": now_iso()}}})
                 continue
-            tid = PW.request(mongo, "aggs", {"interval": "5min", "symbol": sym, "from": want[0], "to": want[-1]}, 2,
-                             "repair:%s" % it["_id"])
+            tid = PW.request(mongo, "aggs", {"interval": "5min", "symbol": sym, "from": want[0], "to": want[-1]}, PW.L1,
+                             "repair:%s" % it["_id"], due_by=PW.due_at(REPAIR_DUE))
             mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"shadow5": {"task": tid, "at": now_iso()}}})
             n += 1
     for it in mongo.find(DB, ITEMS, {"poly_probe.status": "pending"},
@@ -890,7 +891,7 @@ def request_polygon(mongo, log, now_fn=None):
             mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"poly_probe": dict(base, status="skipped")}})
             continue
         tid = PW.request(mongo, "probe", {"interval": it["interval"], "symbol": sym, "from": recent[0],
-                                          "to": recent[-1], "dates": recent}, 3, "repair:%s" % it["_id"])
+                                          "to": recent[-1], "dates": recent}, PW.L2, "repair:%s" % it["_id"])
         mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$set": {"poly_probe": dict(base, status="requested",
                                                                                       task=tid)}})
         n += 1

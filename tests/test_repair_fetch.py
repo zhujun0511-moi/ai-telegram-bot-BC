@@ -494,7 +494,8 @@ RF.request_polygon(M5, log.append, now_fn=NOW)
 tk = {t["_id"]: t for t in M5.find("CommData", "PolygonTasks", {"type": "task"})}
 check("寫進待辦：只近兩年、清單內日期（含未確認的 problem 段）",
       sorted(tk) == ["grouped|2025-03-03", "grouped|2025-03-04"] and
-      all(t["requesters"] == ["repair:J5"] and t["priority"] == 2 for t in tk.values()), sorted(tk))
+      all(t["requesters"] == ["repair:J5"] and t["level"] == PW.L1 and t.get("due_by") for t in tk.values()),
+      sorted(tk))   # 2026-12-13 三級排隊：補抓站日線備份＝L1＋due_by
 check("寫待辦不碰 audit", all("audit" not in d for d in M5.find("CommData", "FetchItems", {"job": "J5"})
                               if d["symbol"] in ("AAA", "CCC")))
 w5 = PW.run_chunk(M5, PG5, HF5, log.append, 1e18, now_fn=NOW)

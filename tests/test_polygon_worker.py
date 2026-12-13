@@ -157,7 +157,7 @@ ok(sorted(d["requesters"]) == ["cert:2026-12-04", "repair:J1"] and d["priority"]
 a1 = W.request(M, "aggs", {"interval": "5min", "symbol": "AAA", "from": "2026-12-01", "to": "2026-12-04"}, 2, "repair:I1", NOW)
 ok(a1 == "aggs|5min|AAA|2026-12-01|2026-12-04", "個股一段編號")
 W.request(M, "grouped", {"date": "2026-12-08"}, 1, "cert:x", NOW)                    # 當天：不打、等明天
-W.request(M, "probe", {"interval": "1day", "symbol": "CCC", "from": "2026-11-02", "to": "2026-11-03"}, 3, "repair:I2", NOW)
+W.request(M, "probe", {"interval": "1day", "symbol": "CCC", "from": "2026-11-02", "to": "2026-11-03"}, W.L2, "repair:I2", NOW)
 
 # ── 執行一塊 ──
 PG = FakePG()
@@ -246,4 +246,75 @@ s6 = W.run_chunk(M6, FakePG(), H6, log.append, time.monotonic() + 60, now_fn=lam
 ok(s6["done"] == 0 and s6["flush_failed"] == 2 and not H6.pending and
    all(W.get(M6, "aggs|15min|T%d|2026-12-01|2026-12-01" % i)["status"] == "pending" for i in range(4)),
    ("提交失敗：不標 done、停下、留 pending", s6))
+# ── 2026-12-13 三級排隊（Jun「照這樣定」）──
+try:
+    W.request(FakeMongo(), "grouped", {"date": "2026-12-03"}, 3, "x", NOW)
+    ok(False, "級別 3 應拒收")
+except ValueError:
+    ok(True, "")
+M7 = FakeMongo()
+W.request(M7, "grouped", {"date": "2026-12-03"}, W.L2, "audit:a", NOW)
+W.request(M7, "grouped", {"date": "2026-12-03"}, W.L1, "repair:j", NOW, due_by="2026-12-08T23:00:00-05:00")
+d7 = W.get(M7, "grouped|2026-12-03")
+ok(d7["level"] == 1 and d7["priority"] == 1 and d7["due_by"] == "2026-12-08T23:00:00-05:00", ("合併取較急", d7))
+W.request(M7, "grouped", {"date": "2026-12-03"}, W.L1, "cert:x", NOW, due_by="2026-12-08T09:30:00-05:00")
+ok(W.get(M7, "grouped|2026-12-03")["due_by"] == "2026-12-08T09:30:00-05:00", "due_by 取較早")
+W.request(M7, "grouped", {"date": "2026-12-02"}, W.L2, "audit:b", NOW, due_by="2026-12-01T00:00:00-05:00")
+ok("due_by" not in W.get(M7, "grouped|2026-12-02"), "L2 不收 due_by")
+
+# 排序：L0 → L1（due_by 早先、空排最後）→ L2；舊單沒 level 用 priority
+ts = [{"_id": "a", "level": 2, "created_at": "1"}, {"_id": "b", "level": 1, "created_at": "2"},
+      {"_id": "c", "level": 1, "due_by": "2026-12-08T09:30", "created_at": "3"},
+      {"_id": "d", "level": 0, "created_at": "4"}, {"_id": "e", "priority": 3, "created_at": "0"},
+      {"_id": "f", "priority": 1, "created_at": "0"}]
+ok([t["_id"] for t in sorted(ts, key=W.order_key)] == ["d", "c", "f", "b", "e", "a"],
+   [t["_id"] for t in sorted(ts, key=W.order_key)])
+ok(W.level_of({"priority": 0}) == 0 and W.level_of({}) == 2 and W.level_of({"level": "x"}) == 2, "level_of")
+
+
+class InjectPG(FakePG):
+    """做第一件時，有人塞進一張 L0 單（模擬棒內新進急件）。"""
+    def __init__(self, mongo):
+        FakePG.__init__(self)
+        self.m = mongo
+
+    def aggs_raw(self, sym, mult, span, a, b):
+        if not self.calls:
+            W.request(self.m, "grouped", {"date": "2026-12-04"}, W.L0, "cert:2026-12-04", NOW)
+        return FakePG.aggs_raw(self, sym, mult, span, a, b)
+
+
+M8 = FakeMongo()
+for i in range(3):
+    W.request(M8, "aggs", {"interval": "15min", "symbol": "L%d" % i, "from": "2026-12-01", "to": "2026-12-01"}, W.L2,
+              "audit:%d" % i, NOW)
+P8 = InjectPG(M8)
+s8 = W.run_chunk(M8, P8, FakeHF(), log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+ok(P8.calls[1] == ("g", "2026-12-04") and s8["done"] == 4, ("棒內新進 L0 下一件就做", P8.calls))
+
+# 同一棒不重試 retry 的單（當天 grouped），也不卡死
+M9 = FakeMongo()
+W.request(M9, "grouped", {"date": "2026-12-08"}, W.L0, "cert:x", NOW)
+W.request(M9, "grouped", {"date": "2026-12-04"}, W.L2, "audit:x", NOW)
+P9 = FakePG()
+s9 = W.run_chunk(M9, P9, FakeHF(), log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+ok(P9.calls == [("g", "2026-12-04")] and s9["retry"] == 1 and s9["done"] == 1, ("retry 只試一次", P9.calls, s9))
+
+# 排隊摘要
+q = W.queue_stats([{"_id": 1, "level": 0}, {"_id": 2, "level": 1, "due_by": "2026-12-08T09:30:00-05:00"},
+                   {"_id": 3, "level": 1, "due_by": "2026-12-08T23:00:00-05:00"},
+                   {"_id": 4, "level": 2, "created_at": "2026-12-01T10:00:00-05:00"},
+                   {"_id": 5, "level": 2, "created_at": "bad"}], NOW)
+ok(q == {"l0": 1, "l1": 2, "l2": 2, "l1_overdue": 1, "l2_oldest_days": 7}, q)
+ok(s9["queue"] == {"l0": 1, "l1": 0, "l2": 0, "l1_overdue": 0, "l2_oldest_days": 0}, s9["queue"])
+
+# 範本：task 帶 level 優先；舊範本 priority 5 夾成 L2
+M10 = FakeMongo()
+M10.col("CommData", "PolygonTasks")["template|t"] = {
+    "_id": "template|t", "type": "template", "every": "daily", "at_et": "00:00", "lookback_days": 1,
+    "task": {"kind": "grouped", "params": {"date": "{date}"}, "priority": 5}}
+W.expand_templates(M10, NOW, log.append)
+ok(W.get(M10, "grouped|2026-12-08")["level"] == 2, "舊範本 priority 5 → L2")
+ok(W.due_at("23:00", NOW) == "2026-12-08T23:00:00-05:00", "due_at 今天")
+ok(W.due_at("09:30", NOW) == "2026-12-09T09:30:00-05:00", "due_at 已過 → 明天")
 print("polygon_worker 離線測試 %d 項通過" % N)

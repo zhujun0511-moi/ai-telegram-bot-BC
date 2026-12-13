@@ -35,7 +35,7 @@ DB, JOBS, ITEMS = "CommData", "FetchJobs", "FetchItems"
 JOB_ID = "datacenter-cert_repair"
 DAILY_CAP = 300               # Jun 12-09：認證每天 TD 上限 300 credits、排在其他需求前
 CAT1_AFTER_DAYS = 45          # 第一類：本地端第 5／20／45 天重抓 Yahoo，45 天仍不好才請 TD（提早門檻待 12-22 前後定）
-PG_PRIORITY = 1               # Polygon 待辦清單優先序（同每日認證）
+PG_LEVEL, PG_DUE = 1, "23:00"  # 2026-12-13 三級排隊：評理第二類 15 分＝L1（當天），due_by 美東 23:00（原 PG_PRIORITY=1）
 B_ABS, B_REL = 0.011, 0.005   # 第一類第二關：三家日線兩兩差 ≤ max(0.011, 0.5%)（暫定，試用後調）
 SPLIT_FACTORS = (2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 100, 1.5, 2.5)
 RATIO_TOL = 0.005             # 拆股比例：四價比值彼此差 ≤0.5%
@@ -419,7 +419,8 @@ def prepare(mongo, hf, log, dry_run=False, today=None):
                     out["pg_ref"] += 1
                     continue
                 tasks.append(PW.request(mongo, "aggs", {"interval": "15min", "symbol": DC.pg_ticker(it["symbol"]),
-                                                        "from": d, "to": d}, PG_PRIORITY, "arbiter:%s" % it["_id"]))
+                                                        "from": d, "to": d}, PG_LEVEL, "arbiter:%s" % it["_id"],
+                                        due_by=PW.due_at(PG_DUE)))
         it["pg_tasks"] = tasks
         out["pg_tasks"] += len(tasks)
         mongo.update_one(DB, ITEMS, {"_id": it["_id"]}, {"$setOnInsert": {k: v for k, v in it.items() if k != "_id"}},

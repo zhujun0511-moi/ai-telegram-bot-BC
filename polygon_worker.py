@@ -15,6 +15,12 @@ polygon_worker.py — Polygon 待辦清單＋工人（2026-12-07，Jun「給 pol
 2026-12-11（Jun「兩件都開工」）：HF dataset 每小時最多 128 次提交（雷區第四十五條）→ 不再每件提交一次，
   改成累積 FLUSH_EVERY 件（或這一棒結束）合併一次提交；提交成功後才在 Mongo 標 done（提交失敗＝留 pending 下次重做、
   這一棒停下且不接力）。release(flush=False) 讓請求方先收集刪除、最後自己一次提交。
+2026-12-13（Jun「工人要清楚單子是有層級的，某些要立刻做、某些不需要立刻做，有明確的排隊機制」＋「照這樣定」）：
+  三級排隊（登記 MongoDB_Standard_v3「2026-12-13 新增登記之四」；指導 handoff_subsystem_data_audit.md §8-D）——
+  欄位 level（0＝L0 立刻／1＝L1 當天／2＝L2 有空）＋due_by（只 L1；美東 ISO）；同 _id 合併時兩者都取較急者；
+  priority 保留＝level（舊程式讀得懂）。排序＝(level, due_by〔空排最後〕, created_at, _id)。
+  **每做完一件就重讀一次待辦**（不再一棒只排一次）→ L0 進來下一件就輪到它。
+  System_State{id:"polygon_chain"}.last_stats.queue＝各級待辦數、L1 過時未做數、L2 最久等幾天（健康報告讀）。
 """
 import argparse
 import datetime as dt
@@ -36,6 +42,13 @@ WORKFLOW = "polygon_worker.yml"
 SPAN = {"1day": (1, "day"), "1hour": (1, "hour"), "15min": (15, "minute"), "5min": (5, "minute"), "1min": (1, "minute")}
 CACHE_COLS = ["symbol", "date", "timestamp", "open", "high", "low", "close", "volume"]
 REF_COLS = ["polygon_ticker", "date", "open", "high", "low", "close", "volume"]
+# 2026-12-13 三級排隊（Jun「照這樣定」）：請求方只選級別，不再自己填數字
+L0, L1, L2 = 0, 1, 2
+LEVELS = {
+    L0: "立刻：有人卡在這張單上等（每日認證要的全市場日線、本地端工單要的查詢）",
+    L1: "當天：今天要做完、有下游在等（認證深查、評理 15 分、補抓站備份／抽樣）；帶 due_by，過時健康報告亮燈",
+    L2: "有空：不急、可等數天（核查缺口認證、補抓站 probe、歷史回補）；不亮燈，只記最久等幾天",
+}
 
 
 def now_iso(now=None):
@@ -57,16 +70,32 @@ def cache_path(params):
                                        params["from"], params["to"])
 
 
-def request(mongo, kind, params, priority, requester, now=None):
-    """寫入一件工作（同 _id 合併：請求方加進清單、優先序取最小）。回 _id。"""
+def request(mongo, kind, params, level, requester, now=None, due_by=None):
+    """寫入一件工作（同 _id 合併：請求方加進清單；level、due_by 都取較急者）。回 _id。
+    level 只收 L0／L1／L2；due_by（美東 ISO 字串）只給 L1。priority 欄保留＝level。"""
+    if level not in LEVELS:
+        raise ValueError("level 只收 L0／L1／L2")
     tid = task_id(kind, params)
+    mins = {"level": level, "priority": level}
+    if due_by and level == L1:
+        mins["due_by"] = due_by
     mongo.update_one(DB, COL, {"_id": tid}, {
         "$setOnInsert": {"type": "task", "kind": kind, "params": params, "status": "pending", "attempts": 0,
                          "created_at": now_iso(now)},
         "$addToSet": {"requesters": requester},
-        "$min": {"priority": priority},
+        "$min": mins,
         "$set": {"updated_at": now_iso(now)}}, upsert=True)
     return tid
+
+
+def due_at(hhmm, now=None):
+    """L1 的 due_by：美東今天 hh:mm；若現在已過，算明天同一時刻（不讓剛寫入的單立刻算過時）。"""
+    now = (now or dt.datetime.now(ET)).astimezone(ET)
+    hh, mm = (int(x) for x in hhmm.split(":"))
+    d = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if d <= now:
+        d += dt.timedelta(days=1)
+    return d.isoformat()
 
 
 def get(mongo, tid):
@@ -119,7 +148,8 @@ def expand_templates(mongo, now_et, log):
         days = occurrences(tpl, now_et)
         t = tpl.get("task") or {}
         for d in days:
-            request(mongo, t["kind"], fill(t.get("params"), d), int(t.get("priority", 5)), tpl["_id"], now_et)
+            lv = int(t.get("level", t.get("priority", L2)))
+            request(mongo, t["kind"], fill(t.get("params"), d), min(max(lv, L0), L2), tpl["_id"], now_et)
             n += 1
         if days:
             mongo.update_one(DB, COL, {"_id": tpl["_id"]}, {"$set": {"last_generated": days[-1],
@@ -188,10 +218,49 @@ def execute(t, pg, hf, today):
     return "done", {"n": len(rows), "path": path}
 
 
+def level_of(t):
+    """沒有 level 的舊單：用 priority（舊 1／2／3 → 夾進 0～2）；都沒有＝L2。"""
+    v = t.get("level", t.get("priority", L2))
+    try:
+        return min(max(int(v), L0), L2)
+    except (TypeError, ValueError):
+        return L2
+
+
+def order_key(t):
+    return (level_of(t), t.get("due_by") or "~", str(t.get("created_at")), t["_id"])
+
+
 def pending(mongo):
     ts = [t for t in mongo.find(DB, COL, {"type": "task", "status": "pending"})]
-    ts.sort(key=lambda t: (t.get("priority", 9), str(t.get("created_at")), t["_id"]))
+    ts.sort(key=order_key)
     return ts
+
+
+def next_task(mongo, skip):
+    """重讀待辦、挑最急的一件（skip＝這一棒已試過或已暫存待提交的 _id）。沒有回 None。"""
+    for t in pending(mongo):
+        if t["_id"] not in skip:
+            return t
+    return None
+
+
+def queue_stats(tasks, now_et):
+    """各級待辦數、L1 過了 due_by 未做數、L2 最久等幾天（只數量，健康報告讀）。"""
+    now_s = now_iso(now_et)
+    q = {"l0": 0, "l1": 0, "l2": 0, "l1_overdue": 0, "l2_oldest_days": 0}
+    for t in tasks:
+        lv = level_of(t)
+        q["l%d" % lv] += 1
+        if lv == L1 and t.get("due_by") and str(t["due_by"]) < now_s:
+            q["l1_overdue"] += 1
+        if lv == L2 and t.get("created_at"):
+            try:
+                c = dt.datetime.fromisoformat(str(t["created_at"])).astimezone(ET)
+                q["l2_oldest_days"] = max(q["l2_oldest_days"], (now_et - c).days)
+            except ValueError:
+                pass
+    return q
 
 
 def run_chunk(mongo, pg, hf, log, deadline, now_fn=None, flush_every=FLUSH_EVERY):
@@ -225,10 +294,12 @@ def run_chunk(mongo, pg, hf, log, deadline, now_fn=None, flush_every=FLUSH_EVERY
         staged.clear()
         return True
 
-    todo = pending(mongo)
-    for i, t in enumerate(todo):
-        if time.monotonic() > deadline:
+    tried = set()                 # 這一棒已試過（retry／error）或已暫存待提交的 _id
+    while time.monotonic() <= deadline:
+        t = next_task(mongo, tried)            # 2026-12-13：每件重讀待辦，L0 進來下一件就輪到它
+        if t is None:
             break
+        tried.add(t["_id"])
         res, result = execute(t, pg, hf, today)
         if res == "retry":
             st["retry"] += 1
@@ -247,9 +318,11 @@ def run_chunk(mongo, pg, hf, log, deadline, now_fn=None, flush_every=FLUSH_EVERY
         if len(staged) >= flush_every and not commit():
             break
     commit()
-    today_ok = [t for t in pending(mongo) if not _not_yet(t, today)]
+    rest = pending(mongo)
+    today_ok = [t for t in rest if not _not_yet(t, today)]
     st["left"] = len(today_ok)
-    st["waiting_today"] = len(pending(mongo)) - len(today_ok)
+    st["waiting_today"] = len(rest) - len(today_ok)
+    st["queue"] = queue_stats(rest, now_fn())
     return st
 
 
@@ -309,6 +382,9 @@ def main():
     log("[Polygon 工人] 本棒：範本產生 %d、完成 %d、等明天以後 %d、重試中 %d、失敗 %d；剩 %d 件；合併提交 %d 次%s" % (
         st["generated"], st["done"], st["waiting_today"], st["errors"], st["failed"], st["left"], st["commits"],
         "、提交失敗 %d 件（等排程重做）" % st["flush_failed"] if st["flush_failed"] else ""))
+    q = st["queue"]
+    log("[Polygon 工人] 排隊：L0 %d／L1 %d（過時 %d）／L2 %d（最久 %d 天）" % (
+        q["l0"], q["l1"], q["l1_overdue"], q["l2"], q["l2_oldest_days"]))
     if relay:
         kick(log)
         log("[Polygon 工人] 接力第 %d 棒" % relays)

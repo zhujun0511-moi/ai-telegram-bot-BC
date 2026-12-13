@@ -411,12 +411,30 @@ def cert_section(_mc, runs=None, now=None):
         ptxt = "🔴 " + ptxt
         alarm = True
     lines.append(ptxt)
+    qtxt, qa = queue_line(stt)
+    if qtxt:
+        lines.append(qtxt)
+        alarm = alarm or qa
     sl, sa = cert_state_lines(M.find_one("StockData", "System_State", {"id": "daily_cert"}),
                               M.find_one("StockData", "System_State", {"id": "repair_arbiter"}))
     lines += sl
     ll, la = listing_state_lines(M.find_one("StockData", "System_State", {"id": "listing_events"}))
     lines += ll
     return lines, alarm or sa or la
+
+
+def queue_line(stt):
+    """2026-12-13（Jun「工人要清楚單子是有層級的……有明確的排隊機制」「照這樣定」）：Polygon 工人三級排隊摘要 → (行, 是否紅燈)。
+    L1 過了 due_by 還沒做＝排隊塞住 → 紅燈；L2 等再久都不亮燈，只顯示最久等幾天。舊版工人沒寫 queue → 不顯示。"""
+    q = (stt or {}).get("queue")
+    if not q:
+        return None, False
+    txt = "Polygon 排隊：L0 立刻 %d｜L1 當天 %d｜L2 有空 %d" % (q.get("l0", 0), q.get("l1", 0), q.get("l2", 0))
+    if q.get("l2"):
+        txt += "（最久等 %d 天）" % q.get("l2_oldest_days", 0)
+    if q.get("l1_overdue"):
+        return "🔴 " + txt + "；L1 過了截止時間未做 %d 件" % q["l1_overdue"], True
+    return txt, False
 
 
 def listing_state_lines(doc):
