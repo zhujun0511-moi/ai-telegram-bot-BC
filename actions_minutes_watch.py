@@ -414,7 +414,38 @@ def cert_section(_mc, runs=None, now=None):
     sl, sa = cert_state_lines(M.find_one("StockData", "System_State", {"id": "daily_cert"}),
                               M.find_one("StockData", "System_State", {"id": "repair_arbiter"}))
     lines += sl
-    return lines, alarm or sa
+    ll, la = listing_state_lines(M.find_one("StockData", "System_State", {"id": "listing_events"}))
+    lines += ll
+    return lines, alarm or sa or la
+
+
+def listing_state_lines(doc):
+    """2026-12-13（本地端工單 OGN；Jun「照範圍開工」）：上市事件寫進 System_State 的數量摘要 → (lines, alarm)。
+    交易對帳（超過閾值、新報、查無原因）＋待出身份附件積壓。只有計數，不含代號。對帳失敗才拉紅燈。"""
+    if not doc:
+        return ["上市事件摘要：還沒有紀錄（新代碼首跑後才有）"], False
+    lines, alarm = [], False
+    r = doc.get("recon") or {}
+    if r.get("error"):
+        lines.append("🔴 交易對帳失敗（%s），最近一次 %s" % (r["error"], _hm(doc.get("last_run_at"))))
+        alarm = True
+    elif r:
+        bc = r.get("by_cause") or {}
+        un = bc.get("unexplained", 0)
+        txt = "交易對帳（到 %s）：超過閾值 %s 支、今天新報 %s 支" % (r.get("last_day") or "?", r.get("flagged", 0), r.get("new_events", 0))
+        if un:                       # 12-13 回測：平均每天約 1 支（多為冷門股暫時沒成交），只標 ⚠️、不拉紅燈
+            txt = "⚠️ " + txt + "，其中查無原因 %d 支" % un
+        lines.append(txt)
+    p = doc.get("pending_attachment") or {}
+    if p.get("error"):
+        lines.append("⚠️ 待出身份附件：讀取失敗（%s）" % p["error"])
+    elif p:
+        tot = p.get("total", 0)
+        if tot:
+            lines.append("⚠️ 待出身份附件 %d 筆（%s；最早 %s 報）" % (tot, _kv(p.get("by_kind")), p.get("oldest") or "?"))
+        else:
+            lines.append("待出身份附件：0")
+    return lines, alarm
 
 
 def _hm(iso):

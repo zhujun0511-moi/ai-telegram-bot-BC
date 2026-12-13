@@ -32,11 +32,16 @@ CRON_EDT, CRON_EST = "0 11 * * 2-6", "0 12 * * 2-6"   # 美東 07:00：夏令 UT
 NEW_LISTING_TYPES = ("CS", "OS", "ADRC", "GDR", "ETF", "ETN", "ETV", "ETS")
 SNAP_COLS = ["ticker", "name", "type", "primary_exchange", "cik", "composite_figi", "share_class_figi", "list_date"]
 EVENT_COLS = ["_id", "detected", "kind", "symbol", "new_symbol", "entity", "name", "type", "exchange_old", "exchange_new",
-              "effective", "scope", "confidence", "split_from", "split_to", "prev_symbol", "prev_to"]
+              "effective", "scope", "confidence", "split_from", "split_to", "prev_symbol", "prev_to",
+              "last_trade", "gap_days", "threshold", "cause"]     # 2026-12-13 後四欄只有 no_trade 帶
 KINDS = ("new_listing", "relisted", "delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused",
-         "split_announced")
+         "split_announced", "no_trade")
+# 2026-12-13（本地端工單 local-identity_request-OGN-2026-12-11-1；Jun「照範圍開工」）：no_trade＝交易對帳（trade_recon.py）
 # 2026-12-12（本地端工單 RITR／NLST／AGXI；Jun「照範圍開工」）：relisted＝新出現代號的實體在身份表已下市、沒有未結束的段
 IDENTITY_BASE = "_catalog/identity/v6"
+CAUSE_LAB = {"halted": "停牌中", "event": "已有事件", "renamed": "改名", "polygon_delisted": "Polygon 有下市日",
+             "unexplained": "⚠️查無原因"}
+HALTS_PREFIX = "_events/halts/v1"
 
 
 # ══ 純函數（tests/test_listing_events.py）══════════════════════════
@@ -141,7 +146,7 @@ def event(detected, kind, symbol, row, scope, **kw):
          "exchange_new": kw.get("exchange_new", ""), "effective": kw.get("effective", ""), "scope": scope,
          "confidence": kw.get("confidence", "high"), "split_from": kw.get("split_from", ""), "split_to": kw.get("split_to", ""),
          "evidence": kw.get("evidence") or {k: row.get(k) for k in SNAP_COLS + ["delisted_utc", "market", "active"] if row.get(k) is not None}}
-    for k in ("prev_symbol", "prev_to"):           # 2026-12-12 只有 relisted 帶
+    for k in ("prev_symbol", "prev_to", "last_trade", "gap_days", "threshold", "cause"):   # relisted／no_trade 才帶
         if k in kw:
             d[k] = kw[k]
     return d
@@ -224,17 +229,21 @@ def message(today, events, first_run):
     for e in events:
         by.setdefault(e["kind"], []).append(e)
     lab = {"delisted": "下市", "suspected_delisted": "疑似下市", "market_changed": "換市場", "renamed": "改名",
-           "ticker_reused": "代號易主", "split_announced": "拆股公告", "new_listing": "新上市", "relisted": "重新上市"}
+           "ticker_reused": "代號易主", "split_announced": "拆股公告", "new_listing": "新上市", "relisted": "重新上市",
+           "no_trade": "停止成交"}
     lines = ["📋 上市事件（%s 美東）" % today]
     if first_run:
         lines.append("首次執行：只存現役總表，明天起比對新上市／下市／改名。")
     lines.append("｜".join("%s %d" % (lab[k], len(by.get(k, []))) for k in KINDS))
-    for k in ("relisted", "delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused", "split_announced"):
+    for k in ("relisted", "delisted", "suspected_delisted", "market_changed", "renamed", "ticker_reused", "split_announced",
+              "no_trade"):
         for e in by.get(k, []):
             extra = {"renamed": "→ %s" % e["new_symbol"], "market_changed": "%s→%s" % (e["exchange_old"] or "?", e["exchange_new"] or "?"),
                      "delisted": "下市日 %s" % e["effective"], "split_announced": "%s 生效 %s:%s" % (e["effective"], e["split_from"], e["split_to"]),
                      "suspected_delisted": "明天再確認", "ticker_reused": "換了一家公司",
-                     "relisted": "原 %s、%s 結束" % (e.get("prev_symbol") or e["symbol"], e.get("prev_to") or "?")}.get(k, "")
+                     "relisted": "原 %s、%s 結束" % (e.get("prev_symbol") or e["symbol"], e.get("prev_to") or "?"),
+                     "no_trade": "最後成交 %s、連 %s 天沒成交｜%s" % (e.get("last_trade") or "?", e.get("gap_days"),
+                                                               CAUSE_LAB.get(str(e.get("cause") or "").split(":")[0], e.get("cause")))}.get(k, "")
             lines.append("• %s %s %s（%s）" % (lab[k], e["symbol"], extra, e["scope"]))
     nl = [e for e in by.get("new_listing", []) if e["type"] in ("CS", "OS", "ADRC", "GDR")]
     if nl:
@@ -283,6 +292,125 @@ def _scope(mongo, hf, all_out=None):
             if (r.get("entity_id") or "") and not r["entity_id"].startswith("MPQ:"):
                 ents.add(r["entity_id"])
     return dc, syms, ents, (vers[-1] if vers else None)
+
+
+# ══ 2026-12-13 交易對帳（trade_recon.py）══════════════════════════
+
+def _holidays(mongo):
+    doc = mongo.find_one("StockData", "Configs", {"type": "market_calendar"}) or {}
+    return set(str(h)[:10] for h in (doc.get("holidays") or []))
+
+
+def recon_days(last_done, today, holidays, cap):
+    """last_done 之後到美東昨天（含）的交易日，最多 cap 天（取最近的）；last_done 空＝最近 cap 個交易日。"""
+    d, out = dt.date.fromisoformat(today) - dt.timedelta(days=1), []
+    while len(out) < cap:
+        iso = d.isoformat()
+        if last_done and iso <= last_done:
+            break
+        if d.weekday() < 5 and iso not in holidays:
+            out.append(iso)
+        d -= dt.timedelta(days=1)
+    return sorted(out)
+
+
+def _trade_recon(today, raw, hf, mongo, files, cur, scope_syms, sc, lookups_left, log, dry_run):
+    """→ (events, summary)。失敗不影響其他事件（呼叫端包 try）。"""
+    import json as _json
+    import trade_recon as TR
+    st_csv, st_meta = PREFIX + "/trade_state.csv", PREFIX + "/trade_state.json"
+    meta = _json.loads(hf.read(st_meta)) if st_meta in files else {}
+    state = TR.state_from_csv(meta, hf.read(st_csv) if st_csv in files else "")
+    hol = _holidays(mongo)
+    days = recon_days(state["days"][-1] if state["days"] else "", today, hol, TR.WINDOW)
+    added = 0
+    for day in days:
+        g = raw.grouped_raw(day)
+        res = (g or {}).get("results") or []
+        if len(res) < 5000:
+            log("交易對帳：%s 全市場日線取不到或筆數異常（%d），停在這天之前" % (day, len(res)))
+            break
+        traded = {norm(r["T"]) for r in res if r.get("T") and (r.get("v") or 0) > 0}
+        if TR.add_day(state, day, traded, scope_syms):
+            added += 1
+    summ = {"days_added": added, "last_day": state["days"][-1] if state["days"] else "", "tracked": len(state["rows"])}
+    skip = {norm(t) for t, r in cur.items() if (r.get("type") or "") in TR.SKIP_TYPES}
+    fl = TR.flagged(state, skip)
+    summ["flagged"] = len(fl)
+    # 之前報過、後來又成交的 → resolved=resumed
+    since0 = (dt.date.fromisoformat(today) - dt.timedelta(days=KEEP_MONGO_DAYS)).isoformat()
+    opn = [(d["_id"], norm(d.get("symbol")), d.get("last_trade") or "") for d in mongo.find(
+        DB, COL, {"kind": "no_trade", "detected": {"$gte": since0}, "resolved": {"$exists": False}}, {"symbol": 1, "last_trade": 1})]
+    res_ids = TR.resumed(opn, state)
+    summ["resumed"] = len(res_ids)
+    if not dry_run:
+        for _id in res_ids:
+            mongo.update_one(DB, COL, {"_id": _id}, {"$set": {"resolved": "resumed", "written_at": dt.datetime.now(ET).isoformat()}})
+    events, by_cause = [], {}
+    if fl and state["days"]:
+        last_day = state["days"][-1]
+        # 停牌：讀最近 15 個日曆天的停牌檔
+        hrows = []
+        for i in range(15, -1, -1):
+            dd = (dt.date.fromisoformat(last_day) - dt.timedelta(days=i))
+            pth = "%s/%d/%s.csv" % (HALTS_PREFIX, dd.year, dd.isoformat())
+            if pth in files:
+                hrows += parse_csv(hf.read(pth))
+        halted = {norm(t) for t in TR.halted_open(hrows, last_day)}
+        since = (dt.date.fromisoformat(today) - dt.timedelta(days=KEEP_MONGO_DAYS)).isoformat()
+        recent, prev_nt = {}, {}
+        for d in mongo.find(DB, COL, {"detected": {"$gte": since}}, {"kind": 1, "symbol": 1, "new_symbol": 1, "last_trade": 1}):
+            for t in (d.get("symbol"), d.get("new_symbol")):
+                if t:
+                    recent.setdefault(norm(t), set()).add(d.get("kind"))
+            if d.get("kind") == "no_trade":
+                prev_nt.setdefault(norm(d.get("symbol")), set()).add(d.get("last_trade") or "")
+        by_norm = {norm(t): t for t in cur}
+        ent_tickers = {}
+        for t, r in cur.items():
+            ent_tickers.setdefault(entity_of(r), []).append(t)
+        traded_last = {t for t, r in state["rows"].items() if r["bits"].endswith("1")}
+        for sym, gap, thr, lt in fl:
+            if TR.already_reported(prev_nt, sym, lt):
+                continue
+            tk = by_norm.get(sym, sym)
+            row = cur.get(tk) or {}
+            ent = entity_of(row) if row else ""
+            ren = ""
+            if ent and not ent.startswith("NAME:"):
+                others = [t for t in ent_tickers.get(ent, []) if norm(t) != sym and norm(t) in traded_last]
+                ren = others[0] if others else ""
+            kinds = recent.get(sym, set()) - {"no_trade", "new_listing", "split_announced"}
+            lk = None
+            if sym not in halted and not kinds and not ren and lookups_left > 0:
+                lk = _lookup(raw, tk)
+                lookups_left -= 1
+            cause, eff, new_sym, conf = TR.classify(sym, halted, kinds, ren, lk)
+            by_cause[cause.split(":")[0]] = by_cause.get(cause.split(":")[0], 0) + 1
+            events.append(event(today, "no_trade", tk, row, sc(tk, ent) or "local_universe", effective=eff,
+                                confidence=conf, new_symbol=new_sym, entity=ent, last_trade=lt, gap_days=gap,
+                                threshold=thr, cause=cause,
+                                evidence={"last_trade": lt, "gap_days": gap, "threshold": thr, "cause": cause}))
+    summ["new_events"] = len(events)
+    summ["by_cause"] = by_cause
+    if not dry_run and added:
+        hf.add(st_csv, TR.state_to_csv(state))
+        hf.add(st_meta, _json.dumps({"days": state["days"], "window": TR.WINDOW, "written_at": dt.datetime.now(ET).isoformat()},
+                                    ensure_ascii=False))
+    return events, summ
+
+
+def _pending_attach(hf, mongo, files):
+    """已報事件、還沒出身份附件的積壓（只計數）。"""
+    import trade_recon as TR
+    texts = []
+    pat = re.compile(r"^%s/patches/p\d+/(identity_patch|renames_patch)\.csv$" % re.escape(IDENTITY_BASE))
+    for f in sorted(files):
+        if pat.match(f):
+            texts.append(hf.read(f))
+    evs = list(mongo.find(DB, COL, {"kind": {"$in": list(TR.ATTACH_KINDS)}},
+                          {"kind": 1, "symbol": 1, "entity": 1, "scope": 1, "detected": 1, "attachment": 1, "cause": 1, "resolved": 1}))
+    return TR.pending_attachments(evs, TR.patched_symbols(texts))
 
 
 def run(dry_run=False, log=print):
@@ -400,6 +528,17 @@ def run(dry_run=False, log=print):
             events.append(event(today, "split_announced", t, row, scp, id_key="%s-%s" % (t, s.get("execution_date")),
                                 effective=s.get("execution_date") or "", split_from=s.get("split_from"), split_to=s.get("split_to"),
                                 evidence={"polygon_id": s.get("id"), "ticker": t}))
+    # 2026-12-13 交易對帳：名冊內每支要嘛最近有成交、要嘛有事件解釋（失敗只記日誌，不影響其他事件）
+    recon = {}
+    try:
+        nt, recon = _trade_recon(today, raw, hf, mongo, files, cur, scope_syms, sc, LOOKUP_CAP, log, dry_run)
+        events += nt
+        log("交易對帳：新加 %d 個交易日（到 %s）、追蹤 %d 支；超過閾值 %d 支、新報 %d 支、恢復成交 %d 支（%s）" % (
+            recon["days_added"], recon["last_day"] or "-", recon["tracked"], recon["flagged"], recon["new_events"], recon["resumed"],
+            "、".join("%s %d" % (k, v) for k, v in sorted(recon["by_cause"].items())) or "無"))
+    except Exception as e:
+        recon = {"error": type(e).__name__}
+        log("⚠️ 交易對帳失敗（%s），其他事件照常" % type(e).__name__)
     cnt = {k: sum(1 for e in events if e["kind"] == k) for k in KINDS}
     log("事件：" + "、".join("%s %d" % (k, v) for k, v in cnt.items()) + ("（首次執行，只存快照）" if first_run else ""))
     if dry_run:
@@ -421,6 +560,18 @@ def run(dry_run=False, log=print):
             hf.delete("%s/snapshots/%s.csv" % (PREFIX, d))
     hf.flush(".", "listing events %s" % today)
     log("寫入：Mongo %d 筆、刪 30 天前 %d 筆；dataset 快照＋事件已上傳" % (len(events), pr.deleted_count))
+    # 2026-12-13 健康報告用摘要（只放數量）：交易對帳＋待出附件積壓
+    try:
+        pend = _pending_attach(hf, mongo, files)
+    except Exception as e:
+        pend = {"error": type(e).__name__}
+    try:
+        mongo.update_one("StockData", "System_State", {"id": "listing_events"},
+                         {"$set": {"last_run_at": wa, "detected": today, "counts": cnt, "recon": recon, "pending_attachment": pend}},
+                         upsert=True)
+    except Exception as e:
+        log("⚠️ System_State 摘要寫入失敗（%s）" % type(e).__name__)
+    log("待出附件：%s" % (pend.get("total", "?") if "error" not in pend else "讀取失敗"))
     notify(message(today, events, first_run), report_type=REPORT_TYPE)
     return 0
 
