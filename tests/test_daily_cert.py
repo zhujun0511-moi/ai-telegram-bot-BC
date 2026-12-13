@@ -308,4 +308,29 @@ f5.update(pb)
 lines = []
 C.run(D, FakeHF(f5), FakePG(), None, set(), lines.append, time.monotonic() + 600, random.Random(1))
 ok(any("重疊日不符 1 支" in x for x in lines), "重疊日：快照被取代不算、只差量不算、價格不同（HL）才算")
+# ── 2026-12-12 多日／遲到／重傳／跳過紀錄／接力 ──
+up = {"2026-12-04": "a", "2026-12-07": "b", "2026-12-08": "c", "2026-12-09": "d2", "2026-12-11": "e", "2026-12-12": "f"}
+rs = {"2026-12-07": "", "2026-12-08": "c", "2026-12-09": "d1"}
+pd_ = C.pending_days(up, rs, "2026-12-12")
+ok(pd_ == [("2026-12-09", True), ("2026-12-11", False)], ("選日：起始日前不補、舊結果不重認、sha 變重認、今天不做、舊到新", pd_))
+ok(C.pending_days({"2026-11-01": "x", "2026-12-20": "y"}, {}, "2027-01-20") == [("2026-12-20", False)], "只看往前 35 天")
+ok(C.pending_days({"2026-12-04": "a"}, {}, "2026-12-05", start="2000-01-01", lookback=3650) == [("2026-12-04", False)],
+   "指定日期模式不受起始日限制")
+rows = [dict(id="A", status="open", date="2026-12-09", first_seen="2026-12-09"),
+        dict(id="B", status="open", date="2026-12-09", first_seen="2026-12-09"),
+        dict(id="C", status="open", date="2026-12-09", first_seen="2026-12-10"),
+        dict(id="D", status="closed", date="2026-12-09", first_seen="2026-12-09", outcome="yahoo_fixed"),
+        dict(id="E", status="open", date="2026-12-08", first_seen="2026-12-08")]
+n = C.close_superseded(rows, "2026-12-09", {"A"})
+ok(n == 1 and rows[1]["outcome"] == "superseded_reupload" and rows[0]["status"] == "open" and rows[2]["status"] == "open"
+   and rows[3]["outcome"] == "yahoo_fixed" and rows[4]["status"] == "open",
+   "重傳重認：只關當晚自己認出、這次沒再出現的 open 列")
+sd = None
+for i in range(12):
+    sd = C.skip_doc(sd, "2026-12-11", "t%d" % i)
+ok(sd["date"] == "2026-12-11" and len(sd["attempts"]) == C.SKIP_MAX_ATTEMPTS and sd["attempts"][-1] == {"at": "t11", "reason": "not_yet"},
+   "跳過紀錄追加、最多留 10 筆")
+ok(C.relay_next({}, "2026-12-13") == (True, 1) and C.relay_next({"relay_date": "2026-12-12", "relays": 39}, "2026-12-13") == (True, 1)
+   and C.relay_next({"relay_date": "2026-12-13", "relays": 39}, "2026-12-13") == (True, 40)
+   and C.relay_next({"relay_date": "2026-12-13", "relays": 40}, "2026-12-13")[0] is False, "接力：每個美東日上限 40 棒、換日歸零")
 print("daily_cert 離線測試 %d 項通過" % N)

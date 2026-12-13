@@ -36,6 +36,7 @@ import hashlib
 import io
 import json
 import random
+import re
 import sys
 import time
 from zoneinfo import ZoneInfo
@@ -52,6 +53,14 @@ FULL_BARS = 26
 MIN_GROUPED = 5000           # Polygon 全市場日線少於此筆數＝尚未就緒（全市場約 12,000）→ 不寫，留給下一次排程
 LAYERS = ("1d", "15min", "1hour")
 REJ_BASIS = "polygon+td 一致、yahoo 不同"   # 2026-12-08 只給判定：剔除（明確錯誤）的依據文字
+# 2026-12-12 多日／遲到／重傳／接力（Jun「照範圍開工」；MongoDB_Standard_v3「2026-12-12 新增登記之二」）
+CERT_START = "2026-12-07"    # Jun 12-12 定：起始日（12-04 交表不補認證）
+LOOKBACK_DAYS = 35           # 往前最多看幾天
+MAX_RELAYS = 40              # 每個美東日最多接力棒數
+SKIP_KEEP_DAYS, SKIP_MAX_ATTEMPTS = 30, 10
+TD_DAILY_BARS = 40           # 清單內收盤核對讀 Mongo D 最近幾根（原 10；遲到約 25 個交易日內仍對得到）
+WORKFLOW = "daily_cert.yml"
+SKIP = RES + "/_trial/_skipped"     # 跳過紀錄（R5）
 
 
 def now_iso():
@@ -357,6 +366,44 @@ def repair_item(symbol, asset, day, layer, k, fields, reason, category, tier0, t
                 last_attempt="", outcome="", td_file="", outcome_detail="")
 
 
+def close_superseded(rows, day, new_ids):
+    """2026-12-12 重傳重認：date＝day 且 first_seen＝day（當晚自己認出的）、仍 open、這次沒再出現 → closed。回結案數。"""
+    n = 0
+    for r in rows:
+        if (r["status"] == "open" and str(r["date"])[:10] == day and str(r.get("first_seen") or "")[:10] == day
+                and r["id"] not in new_ids):
+            r.update(status="closed", outcome="superseded_reupload", last_attempt=day)
+            n += 1
+    return n
+
+
+def pending_days(uploads, results, today, start=CERT_START, lookback=LOOKBACK_DAYS):
+    """2026-12-12 純函數。uploads＝{日: 交表 manifest sha256}；results＝{日: 結果記的 upload_sha256（舊結果＝""）}。
+    回 [(日, 是否重傳)]，舊到新：窗口內、早於 today；沒結果 → 待認證；結果有記 sha 且不同 → 重傳重認。"""
+    lo = max(start, (dt.date.fromisoformat(today) - dt.timedelta(days=lookback)).isoformat())
+    out = []
+    for d in sorted(uploads):
+        if not (lo <= d < today):
+            continue
+        if d not in results:
+            out.append((d, False))
+        elif results[d] and results[d] != uploads[d]:
+            out.append((d, True))
+    return out
+
+
+def skip_doc(old, day, at, reason="not_yet"):
+    """2026-12-12 跳過紀錄：追加一次嘗試，最多留 SKIP_MAX_ATTEMPTS 筆。"""
+    att = list((old or {}).get("attempts") or []) + [{"at": at, "reason": reason}]
+    return {"date": day, "attempts": att[-SKIP_MAX_ATTEMPTS:]}
+
+
+def relay_next(state, today):
+    """2026-12-12 → (可否接力, 接力後當天棒數)。state＝System_State daily_cert。"""
+    n = int((state or {}).get("relays") or 0) if (state or {}).get("relay_date") == today else 0
+    return (n < MAX_RELAYS), n + 1
+
+
 def merge_repair(old, new, fixed_ids, today):
     """old／new＝list[dict]。既有的不動（首見日、嘗試次數保留）；新 id 加入；fixed_ids（前一天重抓版已不再超出）→ 關閉。"""
     by = {r["id"]: dict(r) for r in old}
@@ -471,7 +518,7 @@ def load_ref(hf, day):
     return {r["polygon_ticker"]: r for r in df.to_dict("records")}
 
 
-def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
+def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
     """td_daily＝callable(symbols, day) → {代號: TD 日線收盤}（讀 Mongo D、不花額度）；None＝不核。
     2026-12-08 P1：認證內不再呼叫 TD（仲裁移補抓站 P2）；rnd 保留介面（不再抽查）。"""
     import pandas as pd
@@ -746,6 +793,8 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
 
     # 9. 待修清單（累積）
     rl, added, closed = merge_repair(load_repair(hf), new_items, fixed_ids, day)
+    sup = close_superseded(rl, day, {r["id"] for r in new_items}) if reupload else 0   # 2026-12-12 重傳重認
+    closed += sup
     # 2026-12-09 P2：合併補抓站評理結果（_repair_verdict；待修清單仍只有本程式寫）
     try:
         import repair_arbiter as RA
@@ -754,7 +803,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd):
         v_applied = v_closed = 0
         log("[每日認證] ⚠️ 評理結果合併失敗 %s，下晚再合併" % type(e).__name__)
     st["repair"] = {"added": added, "closed": closed + v_closed, "open": sum(1 for r in rl if r["status"] == "open"),
-                    "total": len(rl), "verdicts_applied": v_applied, "verdicts_closed": v_closed}
+                    "total": len(rl), "verdicts_applied": v_applied, "verdicts_closed": v_closed, "superseded": sup}
     log("[每日認證] 待修清單：新增 %d、關閉 %d（其中評理 %d）、未結 %d、累計 %d；套用評理 %d 筆" % (
         added, closed + v_closed, v_closed, st["repair"]["open"], len(rl), v_applied))
 
@@ -795,10 +844,12 @@ def main():
     ap.add_argument("--trial", type=int, default=1, help="1＝寫 _daily_result/_trial/（本版只支援 1）")
     ap.add_argument("--dry-run", action="store_true", help="只讀交表、算疑點，不打外部、不寫")
     a = ap.parse_args()
-    a.date = a.date or et_yesterday()
-    dt.date.fromisoformat(a.date)
+    auto = not a.date                         # 2026-12-12：不給日期＝排程模式（多日、遲到、重傳、接力）
+    target = a.date or et_yesterday()
+    dt.date.fromisoformat(target)
+    a.date = target
     log0 = print
-    log0("[每日認證] 交易日 %s" % a.date)
+    log0("[每日認證] %s %s" % ("排程目標日" if auto else "指定交易日", target))
     if a.trial != 1:
         print("[每日認證] 本版只支援試跑（--trial 1）")
         return 1
@@ -813,29 +864,76 @@ def main():
     mongo.close_all()
     in_list = set((cfg[0].get("full_set") if cfg else None) or [])
     log("[每日認證] 清單 %d 支" % len(in_list))
-    base = "%s/_trial/%s" % (RES, a.date)
+    today = dt.datetime.now(ET).date().isoformat()
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    tgt_uploaded = hf.read_bytes("%s/%s/manifest.json" % (UP, target)) is not None
+    if not tgt_uploaded and dt.date.fromisoformat(target).weekday() >= 5:
+        tgt_uploaded = None                   # 週末本來就沒有交表，不算未交
 
-    def save_state(status, man=None):
+    def save_state(status, man=None, extra=None):
         """2026-12-12：摘要寫 Mongo 給健康報告；寫失敗只記日誌，不影響認證。"""
         if a.dry_run:
             return
         try:
             mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
-            mongo.update_one("StockData", "System_State", {"id": "daily_cert"},
-                             {"$set": cert_state(status, a.date, now_iso(), man)}, upsert=True)
+            doc = cert_state(status, a.date, now_iso(), man)
+            doc.update(target=target, target_uploaded=tgt_uploaded, **(extra or {}))
+            mongo.update_one("StockData", "System_State", {"id": "daily_cert"}, {"$set": doc}, upsert=True)
         except Exception as e:
             log("[每日認證] ⚠️ 摘要寫 Mongo 失敗 %s" % type(e).__name__)
         finally:
             mongo.close_all()
 
-    if not hf.read("%s/%s/manifest.json" % (UP, a.date)):
-        log("[每日認證] not_yet：本地尚未交表，本次不做（保底排程會再看）")
-        save_state("not_yet")
+    # R5 跳過紀錄（2026-12-12）：排程目標日（週一～週五）還沒交表
+    if auto and tgt_uploaded is False:
+        log("[每日認證] not_yet：%s 本地尚未交表（留跳過紀錄；保底排程會再看）" % target)
+        if not a.dry_run:
+            try:
+                sp = "%s/%s.json" % (SKIP, target)
+                old = hf.read(sp)
+                hf.add(sp, json.dumps(skip_doc(json.loads(old) if old else None, target, now_iso()),
+                                      ensure_ascii=False, indent=1))
+                cut = (dt.date.fromisoformat(today) - dt.timedelta(days=SKIP_KEEP_DAYS)).isoformat()
+                for f in hf.list_files():
+                    m = re.match(r"%s/(\d{4}-\d{2}-\d{2})\.json$" % re.escape(SKIP), f)
+                    if m and m.group(1) < cut:
+                        hf.delete(f)
+                hf.flush(".", "daily_cert 跳過紀錄 %s" % target)
+            except Exception as e:
+                hf.pending = []
+                log("[每日認證] ⚠️ 跳過紀錄寫入失敗 %s" % type(e).__name__)
+
+    # R1／R2 選日（2026-12-12）：有交表、沒結果或重傳 → 待認證；每次只做最舊一天
+    files = hf.list_files()
+    up_days = {m.group(1) for f in files for m in [re.match(r"%s/(\d{4}-\d{2}-\d{2})/manifest\.json$" % UP, f)] if m}
+    res_days = {m.group(1) for f in files
+                for m in [re.match(r"%s/_trial/(\d{4}-\d{2}-\d{2})/manifest\.json$" % RES, f)] if m}
+    if auto:
+        lo = max(CERT_START, (dt.date.fromisoformat(today) - dt.timedelta(days=LOOKBACK_DAYS)).isoformat())
+        cand = {d for d in up_days if lo <= d < today}
+    else:
+        cand = {target} & up_days
+    uploads = {d: sha(hf.read_bytes("%s/%s/manifest.json" % (UP, d)) or b"") for d in cand}
+    results = {d: (json.loads(hf.read("%s/_trial/%s/manifest.json" % (RES, d)) or "{}").get("upload_sha256") or "")
+               for d in cand if d in res_days}
+    if auto:
+        pend = pending_days(uploads, results, today)
+    else:
+        pend = pending_days(uploads, results, (dt.date.fromisoformat(target) + dt.timedelta(days=1)).isoformat(),
+                            start="2000-01-01", lookback=3650)
+    if not pend:
+        if tgt_uploaded is False:
+            if not auto:
+                log("[每日認證] not_yet：本地尚未交表，本次不做")
+            save_state("not_yet", extra={"backlog": 0})
+        else:
+            log("[每日認證] 沒有待認證的日子（已有結果、交表未變），不重跑")
+            save_state("already_done", extra={"backlog": 0})
         return 0
-    if not a.dry_run and hf.read(base + "/manifest.json"):
-        log("[每日認證] 當天已有結果，不重跑")
-        save_state("already_done")
-        return 0
+    a.date, reup = pend[0]
+    backlog = len(pend) - 1
+    log("[每日認證] 這次認證 %s%s；之後還有 %d 天待認證" % (a.date, "（重傳重認）" if reup else "", backlog))
+    base = "%s/_trial/%s" % (RES, a.date)
     if a.dry_run:
         up = load_upload(hf, a.date, log)
         log("[每日認證] 試跑：交表%s（不打外部、不寫）" % ("可讀" if up is not None else "讀不到"))
@@ -855,7 +953,7 @@ def main():
         mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
         try:
             for s in symbols:
-                doc = mongo.find_one("StockData", "Bars", {"ticker": s, "period": "D"}, {"bars": {"$slice": 10}}) or {}
+                doc = mongo.find_one("StockData", "Bars", {"ticker": s, "period": "D"}, {"bars": {"$slice": TD_DAILY_BARS}}) or {}
                 for b in doc.get("bars") or []:
                     if str(b.get("t", ""))[:10] == day:
                         out[s] = b.get("c")
@@ -865,7 +963,7 @@ def main():
         return out
 
     t0 = time.monotonic()
-    out = run(a.date, hf, pg, td_daily, in_list, log, t0 + a.deep_min * 60, random.Random(a.date))
+    out = run(a.date, hf, pg, td_daily, in_list, log, t0 + a.deep_min * 60, random.Random(a.date), reupload=reup)
     if out is None:
         log("[每日認證] ❌ 交表讀不到或 sha256 不符")
         return 1
@@ -887,6 +985,7 @@ def main():
                      "第 0 層＝當日收盤≥5 且當日量≥100 萬（近似）；2026-12-11 起附 polygon_ref.parquet＝偏差點的 Polygon bar"
                      "（Polygon 沒有預設地位、是一把尺：尺對就用、不對就捨棄，Jun 12-11）"),
            "polygon_ref_rows": len(out["polyref"]),
+           "upload_sha256": uploads[a.date], "reupload": reup,       # 2026-12-12 重傳判斷
            "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest(),
                      "polygon_ref.parquet": hashlib.sha256(pb).hexdigest()}}
     hf.add(base + "/result.parquet", rb)
@@ -902,7 +1001,26 @@ def main():
     log("[每日認證] ✅ 已寫 %s：%s；類別 %s；Polygon 偏差參考 %d 列；用時 %.1f 分" % (
         base, json.dumps(out["counts"], ensure_ascii=False), json.dumps(out["categories"], ensure_ascii=False),
         len(out["polyref"]), man["minutes"]))
-    save_state("ok", man)
+    # 2026-12-12 接力：還有待認證的日子 → 自己排下一棒（每個美東日上限 MAX_RELAYS）
+    extra = {"backlog": backlog}
+    if backlog:
+        try:
+            mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+            stt = mongo.find_one("StockData", "System_State", {"id": "daily_cert"}) or {}
+        except Exception:
+            stt = {}
+        finally:
+            mongo.close_all()
+        allow, n = relay_next(stt, today)
+        if allow:
+            from courier.outbound import dispatch_workflow
+            ok = dispatch_workflow(WORKFLOW)
+            log("[每日認證] 接力第 %d 棒%s" % (n, "" if ok else "：觸發失敗（等下次排程）"))
+            if ok:
+                extra.update(relay_date=today, relays=n)
+        else:
+            log("[每日認證] 今天接力已達 %d 棒上限，剩下的等下次排程" % MAX_RELAYS)
+    save_state("ok", man, extra)
     return 0
 
 

@@ -435,9 +435,12 @@ def cert_state_lines(dc, ra):
         lines.append("每日認證摘要：還沒有紀錄（新代碼首跑後才有）")
     else:
         ok = dc.get("last_ok") or {}
-        if dc.get("last_status") == "not_yet":
+        if dc.get("target_uploaded") is False or ("target_uploaded" not in dc and dc.get("last_status") == "not_yet"):
             lines.append("⚠️ 每日認證：%s 的表本地尚未交（最近一次 %s 檢查；最後成功 %s）" % (
-                dc.get("last_date"), _hm(dc.get("last_run_at")), ok.get("date") or "無"))
+                dc.get("target") or dc.get("last_date"), _hm(dc.get("last_run_at")), ok.get("date") or "無"))
+        if dc.get("backlog"):                      # 2026-12-12 多日補傳：還有幾天待認證（接力中）
+            lines.append("⏳ 每日認證：還有 %s 天待認證（接力中%s）" % (
+                dc["backlog"], "，%s 第 %s 棒" % (dc.get("relay_date"), dc.get("relays")) if dc.get("relays") else ""))
         if ok:
             rp = ok.get("repair") or {}
             lines.append("每日認證 %s：Polygon 偏差參考 %s 列；類別 %s" % (
