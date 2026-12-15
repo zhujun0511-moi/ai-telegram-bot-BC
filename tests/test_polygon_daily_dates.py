@@ -58,7 +58,7 @@ PG.requests.get = lambda url, timeout=15: R(DAILY)
 d = PG.verify_fetch_polygon("X", "D", "2026-10-01", "2026-12-11")
 ok([x["t"] for x in d] == [w + " 00:00:00" for w in WANT], ("週末 verify D", [x["t"] for x in d]))
 WK = [{"t": ms("2026-11-29T05:00:00+00:00"), "o": 1, "h": 1, "l": 1, "c": 1, "v": 1},     # 週日 0 點（冬令）
-      {"t": ms("2026-12-06T02:00:00+00:00"), "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]     # 新格式：週日 02:00Z
+      {"t": ms("2026-12-07T02:00:00+00:00"), "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]     # 新格式（實測 AAPL）：週一 02:00Z
 PG.requests.get = lambda url, timeout=15: R(WK)
 w = PG.verify_fetch_polygon("X", "W", "2026-11-01", "2026-12-11")
 ok([x["t"] for x in w] == ["2026-11-30 00:00:00", "2026-12-07 00:00:00"], ("週末 verify W→週一", [x["t"] for x in w]))

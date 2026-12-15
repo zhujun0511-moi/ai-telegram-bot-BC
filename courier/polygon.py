@@ -123,7 +123,9 @@ def verify_fetch_polygon(ticker: str, period_label: str, start_date: str, end_da
                 # v12.35 修復：週日 weekday()==6，減6天會退到上一週的週一，不是這週。
                 # 正確做法：週日 +1 天 = 這週的週一。
                 if period_label == "W":
-                    dt_obj = dt_obj + timedelta(days=1)
+                    # 2026-12-14：舊格式週線 t＝週日美東 0 點（UTC 日期週日 → +1）；12-07 起新格式＝週一 02:00 UTC（UTC 日期已是週一）。
+                    # 一律對齊到當週週一。
+                    dt_obj = dt_obj + timedelta(days=1) if dt_obj.weekday() == 6 else dt_obj - timedelta(days=dt_obj.weekday())
                 processed.append({
                     "t": dt_obj.strftime("%Y-%m-%d %H:%M:%S"),
                     "o": r["o"], "h": r["h"],
