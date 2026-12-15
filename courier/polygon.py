@@ -11,7 +11,7 @@ Polygon 改名 Massive（api.polygon.io 將淘汰）時只改本檔。Python 3.9
 """
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pytz
@@ -117,7 +117,8 @@ def verify_fetch_polygon(ticker: str, period_label: str, start_date: str, end_da
                 return []
             processed = []
             for r in results:
-                dt_obj = datetime.fromtimestamp(r["t"] / 1000, EST_TZ)
+                # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
+                dt_obj = datetime.combine(datetime.fromtimestamp(r["t"] / 1000, timezone.utc).date(), datetime.min.time())
                 # W period：Polygon 返回週日戳，統一修正為當週週一（W-MON 錨定）
                 # v12.35 修復：週日 weekday()==6，減6天會退到上一週的週一，不是這週。
                 # 正確做法：週日 +1 天 = 這週的週一。
@@ -321,7 +322,8 @@ def ticket_bar_dates(ticker: str, frm: str, to: str, _log=print) -> Optional[lis
                       {"adjusted": "false", "sort": "asc", "limit": 500}, _log)
     if code != 200 or j is None:
         return None
-    return sorted({datetime.fromtimestamp(r["t"] / 1000, EST_TZ).strftime("%Y-%m-%d")
+    # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
+    return sorted({datetime.fromtimestamp(r["t"] / 1000, timezone.utc).strftime("%Y-%m-%d")
                    for r in (j.get("results") or []) if r.get("t") is not None})
 
 

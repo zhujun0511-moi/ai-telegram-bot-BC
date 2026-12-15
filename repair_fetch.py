@@ -290,8 +290,9 @@ def parse_td(interval, values, want):
 def parse_pg(interval, results, want):
     want, out = set(want), {}
     for r in results or []:
-        t = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc).astimezone(ET)
-        day = t.date().isoformat()
+        tu = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc)
+        t = tu.astimezone(ET)
+        day = (tu if interval == "1day" else t).date().isoformat()   # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
         if day not in want:
             continue
         if interval == "5min":
