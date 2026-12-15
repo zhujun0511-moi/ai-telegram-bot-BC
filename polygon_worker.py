@@ -21,6 +21,9 @@ polygon_worker.py — Polygon 待辦清單＋工人（2026-12-07，Jun「給 pol
   priority 保留＝level（舊程式讀得懂）。排序＝(level, due_by〔空排最後〕, created_at, _id)。
   **每做完一件就重讀一次待辦**（不再一棒只排一次）→ L0 進來下一件就輪到它。
   System_State{id:"polygon_chain"}.last_stats.queue＝各級待辦數、L1 過時未做數、L2 最久等幾天（健康報告讀）。
+2026-12-14（Jun「排程後 立刻進行乙的工作 目前poly沒有太多任務 要充分利用空閒」；登記 MongoDB_Standard_v3「2026-12-14 新增登記之三」）：
+  新工作種類 splits（個股全歷史拆股紀錄 /v3/reference/splits → _polygon_cache/splits/<代號>.parquet，不含價格；
+  不受美東當天限制）。
 """
 import argparse
 import datetime as dt
@@ -42,6 +45,7 @@ WORKFLOW = "polygon_worker.yml"
 SPAN = {"1day": (1, "day"), "1hour": (1, "hour"), "15min": (15, "minute"), "5min": (5, "minute"), "1min": (1, "minute")}
 CACHE_COLS = ["symbol", "date", "timestamp", "open", "high", "low", "close", "volume"]
 REF_COLS = ["polygon_ticker", "date", "open", "high", "low", "close", "volume"]
+SPLITS_COLS = ["symbol", "execution_date", "split_from", "split_to", "polygon_id"]
 # 2026-12-13 三級排隊（Jun「照這樣定」）：請求方只選級別，不再自己填數字
 L0, L1, L2 = 0, 1, 2
 LEVELS = {
@@ -62,7 +66,13 @@ def task_id(kind, params):
         return "grouped|%s" % params["date"]
     if kind in ("aggs", "probe"):
         return "%s|%s|%s|%s|%s" % (kind, params["interval"], params["symbol"], params["from"], params["to"])
+    if kind == "splits":
+        return "splits|%s" % params["symbol"]
     raise ValueError("unknown kind")
+
+
+def splits_path(params):
+    return "%s/splits/%s.parquet" % (CACHE, params["symbol"].replace("/", "_"))
 
 
 def cache_path(params):
@@ -198,6 +208,18 @@ def execute(t, pg, hf, today):
             return "done", {"n": 0, "path": None, "status": j.get("status")}
         path = "%s/%s.parquet" % (GROUPED_REF, p["date"])
         hf.add(path, to_parquet(rows, REF_COLS))       # 2026-12-11：由 run_chunk 合併提交
+        return "done", {"n": len(rows), "path": path}
+    if k == "splits":                       # 2026-12-14：全歷史拆股紀錄，不受當天限制
+        res = pg.all_pages("/v3/reference/splits", {"ticker": p["symbol"], "limit": 1000})
+        if res is None:
+            return "error", None
+        rows = [{"symbol": p["symbol"], "execution_date": r.get("execution_date"), "split_from": r.get("split_from"),
+                 "split_to": r.get("split_to"), "polygon_id": r.get("id")}
+                for r in res if r.get("execution_date")]
+        if not rows:
+            return "done", {"n": 0, "path": None}
+        path = splits_path(p)
+        hf.add(path, to_parquet(rows, SPLITS_COLS))
         return "done", {"n": len(rows), "path": path}
     mult, span = SPAN[p["interval"]]
     if p["to"] >= today:

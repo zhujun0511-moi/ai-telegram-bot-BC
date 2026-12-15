@@ -317,4 +317,33 @@ W.expand_templates(M10, NOW, log.append)
 ok(W.get(M10, "grouped|2026-12-08")["level"] == 2, "舊範本 priority 5 → L2")
 ok(W.due_at("23:00", NOW) == "2026-12-08T23:00:00-05:00", "due_at 今天")
 ok(W.due_at("09:30", NOW) == "2026-12-09T09:30:00-05:00", "due_at 已過 → 明天")
+
+# ── 2026-12-14 splits：全歷史拆股紀錄 ──
+class SplitPG(FakePG):
+    def all_pages(self, path, params):
+        self.calls.append(("s", params["ticker"]))
+        if params["ticker"] in self.bad:
+            return None
+        if params["ticker"] == "NONE":
+            return []
+        return [{"execution_date": "2005-03-14", "split_from": 1, "split_to": 2, "id": "E1"},
+                {"execution_date": "2026-12-08", "split_from": 8, "split_to": 1, "id": "E2"}]
+
+
+M11, HF11 = FakeMongo(), FakeHF()
+s1 = W.request(M11, "splits", {"symbol": "AAA"}, W.L2, "backlog:S4", NOW)
+s1b = W.request(M11, "splits", {"symbol": "AAA"}, W.L2, "backlog:S4", NOW)
+W.request(M11, "splits", {"symbol": "NONE"}, W.L2, "backlog:S4", NOW)
+W.request(M11, "splits", {"symbol": "BAD"}, W.L2, "backlog:S4", NOW)
+ok(s1 == s1b == "splits|AAA", "splits 編號＝代號、去重")
+P11 = SplitPG(bad={"BAD"})
+s11 = W.run_chunk(M11, P11, HF11, log.append, time.monotonic() + 60, now_fn=lambda: NOW)
+ok(s11["done"] == 2 and s11["left"] == 1, ("splits 兩件完成、壞的留待重試", s11))
+r11 = W.get(M11, s1)["result"]
+ok(r11 == {"n": 2, "path": "_polygon_cache/splits/AAA.parquet"} and r11["path"] in HF11.files, r11)
+sp = pd.read_parquet(io.BytesIO(HF11.files[r11["path"]]))
+ok(list(sp.columns) == W.SPLITS_COLS and sp.execution_date.tolist() == ["2005-03-14", "2026-12-08"], "splits 欄位、含當天也照抓")
+ok(W.get(M11, "splits|NONE")["result"] == {"n": 0, "path": None}, "查無：done、不寫檔")
+ok(W.get(M11, "splits|BAD")["attempts"] == 1 and W.get(M11, "splits|BAD")["status"] == "pending", "失敗計一次")
+ok(W.release(M11, HF11, s1, "backlog:S4") and r11["path"] not in HF11.files, "splits 用完刪快取檔")
 print("polygon_worker 離線測試 %d 項通過" % N)
