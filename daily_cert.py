@@ -79,6 +79,38 @@ def cert_state(status, day, at, man=None):
 
 # ══ 純函數（離線可測）═══════════════════════════════════════════════
 
+def pg_daily_format(results, day):
+    """2026-12-14 Polygon 時間戳格式檢查（日線）：全市場單日 results → 計數（不含代號、價格）。
+    unknown＝格式不認得；wrong_date＝認得但換出的日期≠查詢日（MongoDB_Standard「之四」）。"""
+    from courier.polygon import bar_date
+    rows = unknown = wrong = 0
+    for r in results or []:
+        if not r.get("T"):
+            continue
+        rows += 1
+        d = bar_date(r.get("t"), "grouped")      # 全市場單日的 t＝美東 16:00（舊）／20:00（12-07 起），與單支日線不同
+        if d is None:
+            unknown += 1
+        elif d != day:
+            wrong += 1
+    return {"rows": rows, "unknown": unknown, "wrong_date": wrong}
+
+
+def pg_weekly_format(j):
+    """週線（SPY 近幾週）→ {bars, unknown}；取不到 → {error}。"""
+    if j is None:
+        return {"error": "取不到"}
+    from courier.polygon import known_format
+    res = [r for r in (j.get("results") or [])]
+    return {"bars": len(res), "unknown": sum(1 for r in res if not known_format(r.get("t"), "week"))}
+
+
+def pg_format_doc(day, at, daily, weekly):
+    """組 System_State.daily_cert.pg_format。ok＝已檢查到的部分沒有異常（取不到的部分不算格式異常，另顯示）。"""
+    bad = bool(daily and (daily.get("unknown") or daily.get("wrong_date"))) or bool(weekly.get("unknown"))
+    return {"date": day, "at": at, "daily": daily, "weekly": weekly, "ok": not bad}
+
+
 def px_eq(a, b):
     try:
         a, b = float(a), float(b)
@@ -567,10 +599,14 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
             pgd[r["T"]] = {"open": r.get("o"), "high": r.get("h"), "low": r.get("l"), "close": r.get("c"),
                            "volume": r.get("v")}
     log("[每日認證] Polygon 全市場日線：%s" % (("%d 筆" % len(pgd)) if g is not None else "取不到"))
+    fmt = pg_daily_format((g or {}).get("results"), day) if g is not None else None   # 2026-12-14 時間戳格式檢查
+    if fmt and (fmt["unknown"] or fmt["wrong_date"]):
+        log("[每日認證] 🔴 Polygon 日線時間戳格式異常：%d 列中不認得 %d、日期不符 %d（雷區 2026-12-14）"
+            % (fmt["rows"], fmt["unknown"], fmt["wrong_date"]))
     if len(pgd) < MIN_GROUPED:
         # 取不到或筆數太少：不當「Polygon 無此代號」處理，整天不寫，留給下一次排程（Jun 12-06 範圍第 5 條）
         log("[每日認證] ⏳ Polygon 全市場日線尚未就緒（少於 %d 筆）：本次不寫結果" % MIN_GROUPED)
-        return {"not_ready": True}
+        return {"not_ready": True, "pg_daily": fmt}
     ref = pd.DataFrame([dict(polygon_ticker=k, date=day, **v) for k, v in pgd.items()])
     hf.add("%s/%s.parquet" % (REF, day), to_parquet(ref))
 
@@ -828,7 +864,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
             cats[r["category"]] = cats.get(r["category"], 0) + 1
     pref = pd.DataFrame(polyref_rows(new_items, day, pgd, pg15), columns=PREF_COLS)
     return dict(result=df, queue=qdf, repair=rdf, polyref=pref, counts=cnt, categories=cats, stats=st, suspects=len(susp),
-                rejected_bars=0, in_list_suspects=sum(x["in_list"] for x in susp))
+                rejected_bars=0, in_list_suspects=sum(x["in_list"] for x in susp), pg_daily=fmt)
 
 
 def et_yesterday(now=None):
@@ -881,6 +917,31 @@ def main():
             mongo.update_one("StockData", "System_State", {"id": "daily_cert"}, {"$set": doc}, upsert=True)
         except Exception as e:
             log("[每日認證] ⚠️ 摘要寫 Mongo 失敗 %s" % type(e).__name__)
+        finally:
+            mongo.close_all()
+
+    def save_pg_format(pg, daily):
+        """2026-12-14：日線格式（來自全市場日線）＋週線格式（SPY 近 4 週，1 次請求）→ System_State.daily_cert.pg_format。
+        寫失敗只記日誌，不影響認證（MongoDB_Standard「2026-12-14 新增登記之四」）。"""
+        if a.dry_run:
+            return
+        try:
+            d0 = dt.date.fromisoformat(a.date)
+            wj = pg.aggs_raw("SPY", 1, "week", (d0 - dt.timedelta(days=28)).isoformat(), a.date)
+        except Exception as e:
+            log("[每日認證] ⚠️ 週線格式檢查取不到 %s" % type(e).__name__)
+            wj = None
+        doc = pg_format_doc(a.date, now_iso(), daily, pg_weekly_format(wj))
+        if not doc["ok"]:
+            log("[每日認證] 🔴 Polygon 時間戳格式異常：日線 %s；週線 %s（雷區 2026-12-14）" % (daily, doc["weekly"]))
+        else:
+            log("[每日認證] Polygon 時間戳格式檢查：正常（日線 %s 列、週線 %s 根）"
+                % ((daily or {}).get("rows", "-"), doc["weekly"].get("bars", "-")))
+        try:
+            mongo.configure(local_fallback=True, serverSelectionTimeoutMS=20000)
+            mongo.update_one("StockData", "System_State", {"id": "daily_cert"}, {"$set": {"pg_format": doc}}, upsert=True)
+        except Exception as e:
+            log("[每日認證] ⚠️ 格式檢查寫 Mongo 失敗 %s" % type(e).__name__)
         finally:
             mongo.close_all()
 
@@ -967,6 +1028,7 @@ def main():
     if out is None:
         log("[每日認證] ❌ 交表讀不到或 sha256 不符")
         return 1
+    save_pg_format(pg, out.get("pg_daily"))   # 2026-12-14 Polygon 時間戳格式檢查（含 not_ready）
     if out.get("not_ready"):
         return 0
     rb, qb, lb = to_parquet(out["result"]), to_parquet(out["queue"]), to_parquet(out["repair"])

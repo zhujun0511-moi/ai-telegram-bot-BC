@@ -27,6 +27,53 @@ def _key():
     return os.environ.get("POLYGON_KEY", "")
 
 
+# ══ 2026-12-14 Polygon 日線／週線時間戳 → 日期（唯一換算處；雷區 2026-12-14、MongoDB_Standard「之四」）══
+# 已知格式（t＝毫秒 UTC）：
+#   日線 day：UTC 時刻 02:00（2026-12-07 起，＝美東前一晚 21:00）或 04:00／05:00（舊，美東午夜）
+#   週線 week：週一 02:00 UTC（新）或 週日 04:00／05:00 UTC（舊，週日美東午夜）
+#   全市場單日 grouped：美東 16:00（舊，收盤）或 美東 20:00（2026-12-07 起，盤後收盤；UTC 已是隔天）→ 日期＝美東日期
+# 不認得 → known_format 回 False，呼叫端不寫、記日誌；格式再變時每日認證的 pg_format 檢查會亮紅燈。
+_DAY_HOURS_NEW, _DAY_HOURS_OLD = (2,), (4, 5)
+_ET = __import__("zoneinfo").ZoneInfo("America/New_York")
+
+
+class UnknownFormat(ValueError):
+    """Polygon 時間戳不是已知格式（雷區 2026-12-14）：呼叫端當成這次失敗，不寫。"""
+
+
+def _utc(t_ms):
+    return datetime.fromtimestamp(t_ms / 1000, timezone.utc)
+
+
+def known_format(t_ms, span) -> bool:
+    """span＝'day'／'week'／'grouped'。t 是否為已知的 Polygon 時間戳格式。"""
+    try:
+        u = _utc(t_ms)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+    if u.minute or u.second or u.microsecond:
+        return False
+    if span == "day":
+        return u.hour in _DAY_HOURS_NEW + _DAY_HOURS_OLD
+    if span == "week":
+        return (u.weekday() == 0 and u.hour in _DAY_HOURS_NEW) or (u.weekday() == 6 and u.hour in _DAY_HOURS_OLD)
+    if span == "grouped":
+        return u.astimezone(_ET).hour in (16, 20)
+    return False
+
+
+def bar_date(t_ms, span):
+    """已知格式的 t → 'YYYY-MM-DD'（日線＝UTC 日期；週線＝當週週一）；不認得 → None。"""
+    if not known_format(t_ms, span):
+        return None
+    if span == "grouped":
+        return _utc(t_ms).astimezone(_ET).date().isoformat()
+    d = _utc(t_ms).date()
+    if span == "week":
+        d = d + timedelta(days=1) if d.weekday() == 6 else d - timedelta(days=d.weekday())
+    return d.isoformat()
+
+
 # ══ raw_writer 用 ══════════════════════════════════════════════════
 
 class RawPolygon:
@@ -115,22 +162,24 @@ def verify_fetch_polygon(ticker: str, period_label: str, start_date: str, end_da
             results = resp.json().get("results", [])
             if not results:
                 return []
-            processed = []
+            processed, bad = [], 0
+            span = "week" if period_label == "W" else "day"
             for r in results:
-                # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
-                dt_obj = datetime.combine(datetime.fromtimestamp(r["t"] / 1000, timezone.utc).date(), datetime.min.time())
-                # W period：Polygon 返回週日戳，統一修正為當週週一（W-MON 錨定）
-                # v12.35 修復：週日 weekday()==6，減6天會退到上一週的週一，不是這週。
-                # 正確做法：週日 +1 天 = 這週的週一。
-                if period_label == "W":
-                    # 2026-12-14：舊格式週線 t＝週日美東 0 點（UTC 日期週日 → +1）；12-07 起新格式＝週一 02:00 UTC（UTC 日期已是週一）。
-                    # 一律對齊到當週週一。
-                    dt_obj = dt_obj + timedelta(days=1) if dt_obj.weekday() == 6 else dt_obj - timedelta(days=dt_obj.weekday())
+                # 2026-12-14：日期一律經 bar_date（日線＝UTC 日期；週線＝當週週一）；不認得的格式不寫（雷區 2026-12-14）
+                d = bar_date(r.get("t"), span)
+                if d is None:
+                    bad += 1
+                    continue
+                dt_obj = datetime.strptime(d, "%Y-%m-%d")
                 processed.append({
                     "t": dt_obj.strftime("%Y-%m-%d %H:%M:%S"),
                     "o": r["o"], "h": r["h"],
                     "l": r["l"], "c": r["c"], "v": r["v"],
                 })
+            if bad:
+                # 不認得＝狀態未知（回 None，不可回 [] 被當成「確認空」）；整批不寫，等格式確認後再跑
+                _log(f"  ⚠️ [{ticker}/{period_label}] Polygon 時間戳格式不認得 {bad} 根，整批不寫、狀態未知（雷區 2026-12-14）")
+                return None
             return processed
         except Exception as e:
             # ⚠️ scrub：requests 連線例外的 str(e) 會帶出含 apiKey 的 Polygon URL（見 courier/keys / DANGER_ZONES §5）
@@ -325,8 +374,10 @@ def ticket_bar_dates(ticker: str, frm: str, to: str, _log=print) -> Optional[lis
     if code != 200 or j is None:
         return None
     # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
-    return sorted({datetime.fromtimestamp(r["t"] / 1000, timezone.utc).strftime("%Y-%m-%d")
-                   for r in (j.get("results") or []) if r.get("t") is not None})
+    ds = [bar_date(r.get("t"), "day") for r in (j.get("results") or [])]
+    if None in ds:
+        _log("  ⚠️ [%s] Polygon 日線時間戳格式不認得 %d 根，略過（雷區 2026-12-14）" % (ticker, ds.count(None)))
+    return sorted({d for d in ds if d})
 
 
 # ══ 2026-11-28 dataset_health_check 用：TD 日線（Mongo D）對 Polygon 全市場單日（Jun 11-28「照建議改」）══

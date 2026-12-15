@@ -181,9 +181,15 @@ def to_parquet(rows, cols):
 def parse_aggs(interval, results, params):
     rows = []
     for r in results or []:
-        tu = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc)
-        t = tu.astimezone(ET)
-        day = (tu if interval == "1day" else t).date().isoformat()   # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
+        t = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc).astimezone(ET)
+        if interval == "1day":
+            # 2026-12-14：日線日期經 courier.polygon.bar_date（UTC 日期）；不認得的格式整件失敗（雷區 2026-12-14）
+            from courier.polygon import bar_date, UnknownFormat
+            day = bar_date(r["t"], "day")
+            if day is None:
+                raise UnknownFormat("1day")
+        else:
+            day = t.date().isoformat()
         if not (params["from"] <= day <= params["to"]):
             continue
         rows.append({"symbol": params["symbol"], "date": day,
@@ -228,7 +234,10 @@ def execute(t, pg, hf, today):
     j = pg.aggs_raw(p["symbol"], mult, span, p["from"], p["to"])
     if j is None:
         return "error", None
-    rows = parse_aggs(p["interval"], j.get("results"), p)
+    try:
+        rows = parse_aggs(p["interval"], j.get("results"), p)
+    except ValueError:                      # courier.polygon.UnknownFormat：時間戳格式不認得 → 計一次失敗、不寫
+        return "error", {"why": "unknown_t_format"}
     if k == "probe":
         found = {r["date"] for r in rows}
         if p.get("dates"):                  # 只數需求要的那幾天（params.dates 不進編號）

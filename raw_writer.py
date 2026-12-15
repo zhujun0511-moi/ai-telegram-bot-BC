@@ -216,15 +216,22 @@ def actions_rows(splits, dividends):
 
 def _pg_daily_raw(pg, ticker, frm, to):
     """Polygon 未調整日線（實際價）→ {date: row}。免費方案只能查約 2 年內。（原 Polygon.daily_raw，請求經門）"""
+    from courier.polygon import bar_date
     j = pg.daily_raw_json(ticker, frm, to)
-    out = {}
+    out, bad = {}, 0
     for r in (j or {}).get("results") or []:
         # Polygon 日線 t＝美東午夜＝UTC 04:00（夏令）/05:00（冬令）→ UTC 日期即美東日期（勿固定減 5 小時，夏令會跑到前一天）
-        d = dt.datetime.fromtimestamp(r["t"] / 1000, dt.timezone.utc).date().isoformat()
+        # 2026-12-14：12-07 起改 02:00 UTC；日期一律經 courier.polygon.bar_date，不認得的格式不補（留在未補缺口）
+        d = bar_date(r.get("t"), "day")
+        if d is None:
+            bad += 1
+            continue
         try:
             out[d] = bar_row(d, r["o"], r["h"], r["l"], r["c"], r.get("v"))
         except (KeyError, ValueError, TypeError):
             continue
+    if bad:
+        getattr(pg, "_log", print)("  ⚠️ [%s] Polygon 日線時間戳格式不認得 %d 根，不補（雷區 2026-12-14）" % (ticker, bad))
     return out
 
 

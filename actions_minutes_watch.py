@@ -497,6 +497,17 @@ def cert_state_lines(dc, ra):
             lines.append("待修清單：未結 %s／累計 %s（當晚新增 %s、關閉 %s、套用評理 %s）" % (
                 rp.get("open", "-"), rp.get("total", "-"), rp.get("added", "-"), rp.get("closed", "-"),
                 rp.get("verdicts_applied", "-")))
+    pf = (dc or {}).get("pg_format")             # 2026-12-14 Polygon 時間戳格式檢查（MongoDB_Standard「之四」）
+    if pf:
+        dly, wk = pf.get("daily") or {}, pf.get("weekly") or {}
+        if pf.get("ok") is False:
+            lines.append("🔴 Polygon 時間戳格式異常（%s）：日線 %s 列中不認得 %s、日期不符 %s；週線不認得 %s 根——"
+                         "先停用 Polygon 寫入、查公告（雷區 2026-12-14）" % (
+                             pf.get("date"), dly.get("rows", "-"), dly.get("unknown", "-"), dly.get("wrong_date", "-"),
+                             wk.get("unknown", "-")))
+            alarm = True
+        elif wk.get("error"):
+            lines.append("⚠️ Polygon 時間戳格式（%s）：日線正常；週線檢查取不到" % pf.get("date"))
     if not ra:
         lines.append("評理摘要：還沒有紀錄（新代碼首跑後才有）")
     else:

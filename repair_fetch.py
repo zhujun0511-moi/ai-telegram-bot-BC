@@ -290,9 +290,15 @@ def parse_td(interval, values, want):
 def parse_pg(interval, results, want):
     want, out = set(want), {}
     for r in results or []:
-        tu = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc)
-        t = tu.astimezone(ET)
-        day = (tu if interval == "1day" else t).date().isoformat()   # 2026-12-14：Polygon 日線 t 自 2026-12-07 起改 02:00 UTC（＝美東前一天 21:00），日線日期一律取 t 的 UTC 日期（雷區 2026-12-14）
+        t = dt.datetime.fromtimestamp(r["t"] / 1000, tz=dt.timezone.utc).astimezone(ET)
+        if interval == "1day":
+            # 2026-12-14：日線日期經 courier.polygon.bar_date（UTC 日期）；不認得的格式整批不用（雷區 2026-12-14）
+            from courier.polygon import bar_date, UnknownFormat
+            day = bar_date(r["t"], "day")
+            if day is None:
+                raise UnknownFormat("1day")
+        else:
+            day = t.date().isoformat()
         if day not in want:
             continue
         if interval == "5min":
@@ -582,7 +588,10 @@ def poly_probe(pg, item, today):
     j = pg.aggs_raw(sym, mult, span, recent[0], recent[-1])
     if j is None:
         return dict(out, status="error")
-    got = {k[0] for k in parse_pg(item["interval"], j.get("results"), recent)}
+    try:
+        got = {k[0] for k in parse_pg(item["interval"], j.get("results"), recent)}
+    except ValueError:                      # courier.polygon.UnknownFormat
+        return dict(out, status="error", why="unknown_t_format")
     return dict(out, status="ok" if got else "empty", dates_found=len(got))
 
 
@@ -601,7 +610,10 @@ def poly_compare(pg, item, rows, today, rnd):
     j = pg.aggs_raw(sym, mult, span, want[0], want[-1])
     if not j:
         return []
-    pm = parse_pg(item["interval"], j.get("results"), want)
+    try:
+        pm = parse_pg(item["interval"], j.get("results"), want)
+    except ValueError:                      # courier.polygon.UnknownFormat：不比
+        return []
     return compare_rows(item, [r for r in rows if r["date"] in set(want)], pm, today.isoformat())
 
 

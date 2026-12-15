@@ -140,6 +140,8 @@ class FakePG:
         if sym in self.bad:
             return None
         t = dt.datetime.combine(dt.date.fromisoformat(a), dt.time(9, 30), tzinfo=W.ET)
+        if span == "day":                   # 2026-12-14：日線 t 用 Polygon 實際格式（新格式 02:00 UTC）
+            t = dt.datetime.combine(dt.date.fromisoformat(a), dt.time(2, 0), tzinfo=dt.timezone.utc)
         return {"results": [{"t": int(t.timestamp() * 1000), "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10}]}
 
 

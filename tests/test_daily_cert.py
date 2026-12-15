@@ -146,10 +146,10 @@ class EmptyPG(FakePG):
 
 
 hf0, pg0 = FakeHF(files), EmptyPG()
-ok(C.run(D, hf0, pg0, None, set(), lambda *a: None, time.monotonic() + 600, random.Random(1)) == {"not_ready": True}
+ok(C.run(D, hf0, pg0, None, set(), lambda *a: None, time.monotonic() + 600, random.Random(1)) == {"not_ready": True, "pg_daily": None}
    and hf0.added == {} and pg0.calls == ["g"], "Polygon 全市場日線取不到 → not_ready、不寫")
 ok(C.run(D, FakeHF(files), FakePG(), None, set(), lambda *a: None, time.monotonic() + 600,
-         random.Random(1)) == {"not_ready": True}, "全市場日線少於 MIN_GROUPED → not_ready")
+         random.Random(1)).get("not_ready") is True, "全市場日線少於 MIN_GROUPED → not_ready")
 C.MIN_GROUPED = 1   # 假資料只有 3 筆
 ok(C.et_yesterday(dt.datetime(2026, 12, 8, 0, 37, tzinfo=ET)) == "2026-12-07"
    and C.et_yesterday(dt.datetime(2026, 12, 8, 5, 37, tzinfo=dt.timezone.utc)) == "2026-12-07"
@@ -333,4 +333,18 @@ ok(sd["date"] == "2026-12-11" and len(sd["attempts"]) == C.SKIP_MAX_ATTEMPTS and
 ok(C.relay_next({}, "2026-12-13") == (True, 1) and C.relay_next({"relay_date": "2026-12-12", "relays": 39}, "2026-12-13") == (True, 1)
    and C.relay_next({"relay_date": "2026-12-13", "relays": 39}, "2026-12-13") == (True, 40)
    and C.relay_next({"relay_date": "2026-12-13", "relays": 40}, "2026-12-13")[0] is False, "接力：每個美東日上限 40 棒、換日歸零")
+
+# 2026-12-14 Polygon 時間戳格式檢查（日線 grouped＋週線 SPY）
+msu = lambda iso: int(dt.datetime.fromisoformat(iso).timestamp() * 1000)
+# 全市場單日實測：舊格式＝美東 16:00（12-04 21:00Z）、新格式＝美東 20:00（12-11 → 12-12 01:00Z）
+gr = [{"T": "A", "t": msu("2026-12-12T01:00:00+00:00")}, {"T": "B", "t": msu("2026-12-11T21:00:00+00:00")},
+      {"T": "C", "t": msu("2026-12-11T01:00:00+00:00")}, {"T": "D", "t": msu("2026-12-11T02:00:00+00:00")}, {"t": 1}]
+ok(C.pg_daily_format(gr, "2026-12-11") == {"rows": 4, "unknown": 1, "wrong_date": 1}, C.pg_daily_format(gr, "2026-12-11"))
+wk = C.pg_weekly_format({"results": [{"t": msu("2026-12-07T02:00:00+00:00")}, {"t": msu("2026-11-29T05:00:00+00:00")}]})
+ok(wk == {"bars": 2, "unknown": 0}, wk)
+ok(C.pg_weekly_format(None) == {"error": "取不到"}, "週線取不到")
+ok(C.pg_format_doc("d", "at", {"rows": 3, "unknown": 0, "wrong_date": 0}, wk)["ok"]
+   and not C.pg_format_doc("d", "at", {"rows": 3, "unknown": 0, "wrong_date": 1}, wk)["ok"]
+   and not C.pg_format_doc("d", "at", None, {"bars": 1, "unknown": 1})["ok"]
+   and C.pg_format_doc("d", "at", None, {"error": "取不到"})["ok"], "pg_format ok 判定")
 print("daily_cert 離線測試 %d 項通過" % N)

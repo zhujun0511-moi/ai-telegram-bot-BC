@@ -99,4 +99,13 @@ t, al = A.queue_line({"queue": {"l0": 0, "l1": 2, "l2": 5, "l1_overdue": 0, "l2_
 ok(t == "Polygon 排隊：L0 立刻 0｜L1 當天 2｜L2 有空 5（最久等 3 天）" and not al, t)
 t, al = A.queue_line({"queue": {"l0": 1, "l1": 4, "l2": 0, "l1_overdue": 2, "l2_oldest_days": 0}})
 ok(t.startswith("🔴 ") and t.endswith("L1 過了截止時間未做 2 件") and "最久" not in t and al, t)
+
+# 2026-12-14 Polygon 時間戳格式
+pfb = {"date": "2026-12-11", "ok": False, "daily": {"rows": 12000, "unknown": 12000, "wrong_date": 0}, "weekly": {"bars": 4, "unknown": 0}}
+L, al = A.cert_state_lines({"pg_format": pfb}, None)
+ok(al and any(x.startswith("🔴 Polygon 時間戳格式異常（2026-12-11）") and "不認得 12000" in x for x in L), L)
+L, al = A.cert_state_lines({"pg_format": dict(pfb, ok=True, daily={"rows": 1, "unknown": 0, "wrong_date": 0})}, None)
+ok(not al and not any("Polygon 時間戳" in x for x in L), ("正常不出行", L))
+L, al = A.cert_state_lines({"pg_format": {"date": "2026-12-11", "ok": True, "daily": {"rows": 1}, "weekly": {"error": "取不到"}}}, None)
+ok(not al and any(x.startswith("⚠️ Polygon 時間戳格式") for x in L), ("週線取不到只警示", L))
 print("health cert_section 離線測試 %d 項通過" % N)
