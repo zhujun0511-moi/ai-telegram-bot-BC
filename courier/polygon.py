@@ -110,10 +110,31 @@ class RawPolygon:
         return self._get(f"{PG_BASE}/v2/aggs/ticker/{ticker}/range/1/day/{frm}/{to}",
                          {"adjusted": "false", "sort": "asc", "limit": 5000})
 
+    AGGS_MAX_PAGES = 50
+
     def aggs_raw(self, ticker, mult, span, frm, to):
-        """2026-12-02 補抓站伴隨比對：不調整 K 線原始 JSON（span＝day／minute）。"""
-        return self._get(f"{PG_BASE}/v2/aggs/ticker/{ticker}/range/{mult}/{span}/{frm}/{to}",
-                         {"adjusted": "false", "sort": "asc", "limit": 50000})
+        """2026-12-02 補抓站伴隨比對：不調整 K 線原始 JSON（span＝day／minute）。
+        2026-12-16（Jun「先做這兩件」；登記 MongoDB_Standard_v3、雷區 2026-12-15）：limit 算的是基礎分鐘線，
+        長區間分線會被切成多頁 → 跟 next_url 抓完再合併。任一頁失敗回 None（不留半段）；超過 AGGS_MAX_PAGES 也回 None。"""
+        j = self._get(f"{PG_BASE}/v2/aggs/ticker/{ticker}/range/{mult}/{span}/{frm}/{to}",
+                      {"adjusted": "false", "sort": "asc", "limit": 50000})
+        if j is None:
+            return None
+        res, pages, nxt = list(j.get("results") or []), 1, j.get("next_url")
+        while nxt:
+            if pages >= self.AGGS_MAX_PAGES:
+                self._log(f"  ⚠️ [Polygon] aggs 超過 {self.AGGS_MAX_PAGES} 頁，放棄（{ticker} {frm}～{to}）")
+                return None
+            k = self._get(nxt, None)
+            if k is None:
+                return None
+            res += k.get("results") or []
+            pages += 1
+            nxt = k.get("next_url")
+        out = dict(j)
+        out.pop("next_url", None)
+        out["results"], out["resultsCount"], out["pages"] = res, len(res), pages
+        return out
 
     def grouped_raw(self, day):
         """2026-12-02 補抓站 Polygon 備份線：全市場單日、不調整（adjusted=false）原始 JSON；免費版只到近兩年。"""
