@@ -259,6 +259,12 @@ def polyref_path(day):
     return "%s/_trial/%s/polygon_ref.parquet" % (DC.RES, day)
 
 
+def ref_layer_of(x):
+    """2026-12-19：參考檔列的 Polygon 值層級；舊檔沒有 ref_layer 欄（或空值）＝看 layer。"""
+    v = x.get("ref_layer")
+    return v if isinstance(v, str) and v else x["layer"]
+
+
 def load_polyref(hf, day, cache):
     """2026-12-11：每日認證當晚寫的 Polygon 偏差 bar 參考檔 → {id: row}；沒有回 {}。"""
     if day not in cache:
@@ -506,7 +512,8 @@ def judge(mongo, hf, log, today=None):
             o = vote(y, p, td1, quote, r.get("reason"), halted)
         else:
             ref15 = {hm(x["timestamp"]): x for x in load_polyref(hf, day, rcache).values()
-                     if x["symbol"] == r["symbol"] and x["layer"] == "15min"}
+                     if x["symbol"] == r["symbol"] and x["layer"] == "15min"
+                     and ref_layer_of(x) == "15min" and isinstance(x.get("timestamp"), str) and x["timestamp"]}   # 2026-12-19 排除日線退用列
             pb = ref15 if rid in load_polyref(hf, day, rcache) else (pg_bars(it15, day) if it15 else None)   # 2026-12-11 先讀參考檔
             if tb.get(k) is None:
                 o = ("td_missing", "代號對不上（TD 查無）", "TD 無此根", False)

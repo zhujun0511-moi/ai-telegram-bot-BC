@@ -198,7 +198,17 @@ ok(not ({"open", "high", "low", "close", "volume"} & set(rl.columns)), "待修�
 ok(out["categories"] == {"第二類": 3, "第一類": 1, "收盤口徑": 3}, "類別統計（當天、1 小時層不重算）")
 # 2026-12-11 Polygon 偏差 bar 參考檔
 pf = out["polyref"]
-ok(list(pf.columns) == C.PREF_COLS and set(pf.id) <= ids and set(pf.source) == {"polygon"}, "參考檔欄位、只收待修項目")
+ok(list(pf.columns) == C.PREF_COLS and (set(pf.id) - {""}) <= ids and set(pf.source) == {"polygon"}, "參考檔欄位、id 只對待修項目")
+# 2026-12-19：參考檔涵蓋所有有問題的列、鍵與 result 相同
+rs = out["result"]
+prob = {(r.symbol, r.date, r.layer) for r in rs.itertuples() if (r.status == "investigating" or r.category in (C.CAT1, C.CAT2)) and not r.timestamp}
+pk = {(r.symbol, r.date, r.layer) for r in pf.itertuples()}
+ok(pk <= prob, "參考檔每列都對得上 result 的問題列")
+ok(all(r.ref_layer == "1d" and r.timestamp == "" for r in pf[pf.layer == "1d"].itertuples()), "日線列 ref_layer＝1d")
+ok(list(rs.columns)[-2:] == ["certified", "cert_rules"] and all(rs.certified == (rs.status == "certified"))
+   and set(rs.cert_rules) == {C.CERT_RULES}, "result 兩新欄")
+cf = out["certified"]
+ok(list(cf.columns) == C.CERTD_COLS and len(cf) == 0, "樣本日 12-04 早於正式起始日 → 累積檔不收")
 hl = pf[pf.id == "HL|%s|15min|10:00|第二類" % D]
 ok(len(hl) == 1 and hl.iloc[0].timestamp == "%sT10:00:00-05:00" % D and hl.iloc[0].layer == "15min", "15 分偏差給那根")
 ok(all(pf[pf.layer == "1d"].timestamp == ""), "日線偏差給日線、無時間")
@@ -347,4 +357,48 @@ ok(C.pg_format_doc("d", "at", {"rows": 3, "unknown": 0, "wrong_date": 0}, wk)["o
    and not C.pg_format_doc("d", "at", {"rows": 3, "unknown": 0, "wrong_date": 1}, wk)["ok"]
    and not C.pg_format_doc("d", "at", None, {"bars": 1, "unknown": 1})["ok"]
    and C.pg_format_doc("d", "at", None, {"error": "取不到"})["ok"], "pg_format ok 判定")
+# 2026-12-19 polyref_all（純函數）
+D2 = "2026-12-15"
+p15 = {"10:00": bar(1, 2, 0.5, 1.5, 10), "10:15": bar(1.5, 2.5, 1, 2, 20), "11:00": bar(2, 3, 1, 2, 5)}
+rws = [dict(symbol="A", date=D2, layer="1d", timestamp="", status="investigating", basis="b1", category=C.CAT2),
+       dict(symbol="A", date=D2, layer="15min", timestamp="", status="certified", basis="b2", category=C.CAT2),
+       dict(symbol="A", date=D2, layer="1hour", timestamp="", status="certified", basis="b2", category=C.CAT2),
+       dict(symbol="B", date=D2, layer="15min", timestamp="", status="investigating", basis="未查到", category=""),
+       dict(symbol="P", date="2026-12-03", layer="15min", timestamp="", status="investigating", basis="前一天", category=C.CAT1),
+       dict(symbol="Z", date=D2, layer="1d", timestamp="", status="certified", basis="ok", category="收盤口徑")]
+its = [dict(id="A|%s|15min|10:15|第二類" % D2, symbol="A", date=D2, layer="15min", bar_time="%sT10:15:00-05:00" % D2),
+       dict(id="A|%s|1d||第二類" % D2, symbol="A", date=D2, layer="1d", bar_time="")]
+pa = C.polyref_all(rws, its, D2, {D2: {"A": bar(9, 9, 9, 9), "B": bar(8, 8, 8, 8), "Z": bar(1, 1, 1, 1)},
+                                  "2026-12-03": {"P": bar(7, 7, 7, 7)}}, {"A": p15, "B": {}})
+g = {(r["symbol"], r["layer"], r["ref_layer"], r["timestamp"][11:16]): r for r in pa}
+ok(set(g) == {("A", "1d", "1d", ""), ("A", "15min", "15min", "10:15"), ("A", "1hour", "1hour", "09:30"),
+              ("B", "15min", "1d", ""), ("P", "15min", "1d", "")}, sorted(g))
+ok(g[("A", "1d", "1d", "")]["id"] == "A|%s|1d||第二類" % D2 and g[("A", "15min", "15min", "10:15")]["id"].endswith("10:15|第二類")
+   and g[("B", "15min", "1d", "")]["id"] == "", "id 只對上待修項目")
+h = g[("A", "1hour", "1hour", "09:30")]
+ok(h["high"] == 2.5 and h["low"] == 0.5 and h["volume"] == 30, "1 小時＝Polygon 15 分合成（09:30 格含 10:00、10:15）")
+ok(len(C.polyref_all([dict(rws[3])], [], D2, {D2: {"B": bar(8, 8, 8, 8)}}, {"B": p15})) == 3, "分時沒列偏差根 → 整天")
+ok(C.polyref_all([dict(rws[0], symbol="Q")], [], D2, {D2: {}}, {}) == [], "Polygon 沒有就不寫")
+# update_certified（純函數）
+r1 = [dict(symbol="A", date=D2, layer="1d", timestamp="", status="certified", basis="yahoo+polygon"),
+      dict(symbol="B", date=D2, layer="1d", timestamp="", status="investigating", basis="x")]
+c0, s0 = C.update_certified([], r1, [], D2, "t1")
+ok(s0["nightly"] == 1 and [x["symbol"] for x in c0] == ["A"] and c0[0]["via"] == "nightly" and c0[0]["cert_rules"] == C.CERT_RULES, s0)
+c1_, s1 = C.update_certified(c0, r1, [], D2, "t2")
+ok(s1["nightly"] == 0 and c1_[0]["changed_at"] == "t1", "已認證不重寫")
+rl2 = [dict(symbol="B", date=D2, layer="1d", status="closed", outcome="td_confirms_yahoo"),
+       dict(symbol="C", date=D2, layer="15min", status="closed", outcome="td_confirms_yahoo"),
+       dict(symbol="C", date=D2, layer="15min", status="open", outcome=""),
+       dict(symbol="E", date=D2, layer="15min", status="closed", outcome="yahoo_wrong")]
+c2, s2 = C.update_certified(c1_, r1, rl2, "2026-12-05", "t3")
+ok(s2["verdict"] == 1 and {(x["symbol"], x["via"]) for x in c2} == {("A", "nightly"), ("B", "verdict")}, "評理：全數確認才轉入")
+r3 = [dict(r1[0], status="investigating", basis="重傳後不符")]
+c3, s3 = C.update_certified(c2, r3, [], D2, "t4", reupload=True)
+a3 = [x for x in c3 if x["symbol"] == "A"][0]
+ok(s3["revoked"] == 1 and a3["certified"] is False and a3["via"] == "nightly_revoked" and len(c3) == 2, "重傳不再通過 → 改 False、不刪列")
+c4, s4 = C.update_certified(c2, r3, [], D2, "t4", reupload=False)
+ok(s4["revoked"] == 0, "非重傳不撤回")
+c5, s5 = C.update_certified([], [dict(r1[0], date="2026-12-11")],
+                            [dict(symbol="B", date="2026-12-13", layer="1d", status="closed", outcome="td_confirms_yahoo")], D2, "t5")
+ok(c5 == [] and s5["nightly"] == 0 and s5["verdict"] == 0, "正式起始日（12-14）之前不進累積檔")
 print("daily_cert 離線測試 %d 項通過" % N)
