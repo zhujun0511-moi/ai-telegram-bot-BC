@@ -401,4 +401,23 @@ ok(s4["revoked"] == 0, "非重傳不撤回")
 c5, s5 = C.update_certified([], [dict(r1[0], date="2026-12-11")],
                             [dict(symbol="B", date="2026-12-13", layer="1d", status="closed", outcome="td_confirms_yahoo")], D2, "t5")
 ok(c5 == [] and s5["nightly"] == 0 and s5["verdict"] == 0, "正式起始日（12-14）之前不進累積檔")
+# 2026-12-19 晚 前一天日線補判（純函數）
+PD = "2026-12-17"
+pr = {"ST": dict(symbol="ST", date=PD, open=1, high=2, low=0.5, close=1.5, volume=100, source="yahoo"),
+      "BAD": dict(symbol="BAD", date=PD, open=1, high=2, low=0.5, close=1.9, volume=100, source="yahoo"),
+      "NOP": dict(symbol="NOP", date=PD, open=1, high=2, low=0.5, close=1.5, volume=100, source="yahoo"),
+      "Q": dict(symbol="Q", date=PD, open=9, high=9, low=9, close=1.5, volume=100, source="yahoo_quote"),
+      "DONE": dict(symbol="DONE", date=PD, open=1, high=2, low=0.5, close=1.5, volume=100, source="yahoo")}
+ref = {"ST": bar(1, 2, 0.5, 1.5, 100), "BAD": bar(1, 2, 0.5, 1.5, 100), "Q": bar(1, 2, 0.5, 1.5, 100),
+       "DONE": bar(1, 2, 0.5, 1.5, 100)}
+jr, ji, js = C.judge_prev_daily(pr, {"DONE"}, ref, "2026-12-18", {"BAD": "etf"})
+g = {r["symbol"]: r for r in jr}
+ok(set(g) == {"ST", "BAD", "NOP", "Q"}, "前一天已判過的不重判")
+ok(g["ST"]["status"] == "certified" and g["ST"]["date"] == PD and g["ST"]["layer"] == "1d" and g["ST"]["check"] == "prev_day_daily", g["ST"])
+ok(g["BAD"]["status"] == "investigating" and g["BAD"]["category"] == C.CAT2 and len(ji) == 1
+   and ji[0]["id"] == "BAD|%s|1d||第二類" % PD and ji[0]["first_seen"] == "2026-12-18" and ji[0]["asset"] == "etf", ji)
+ok(g["NOP"]["status"] == "investigating" and g["NOP"]["basis"] == "前一天日線：沒有第二家", "Polygon 沒有 → 查證中")
+ok(g["Q"]["status"] == "certified" and g["Q"]["category"] == C.CAT_PROV, "報價快照只認收盤")
+ok(js == {"checked": 4, "certified": 2, "daily_bad": 1, "no_pg": 1}, js)
+ok(C.CERT_RULES == "cert_dc.v2", "規則升號 v2")
 print("daily_cert 離線測試 %d 項通過" % N)

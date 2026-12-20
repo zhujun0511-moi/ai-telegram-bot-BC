@@ -67,7 +67,8 @@ TD_DAILY_BARS = 40           # 清單內收盤核對讀 Mongo D 最近幾根（�
 WORKFLOW = "daily_cert.yml"
 SKIP = RES + "/_trial/_skipped"     # 跳過紀錄（R5）
 # 2026-12-19 正式化（MongoDB_Standard_v3「2026-12-19 新增登記之二」）
-CERT_RULES = "cert_dc.v1"           # 認證規則版本：判定規則一改就升號，變更記在 handoff_subsystem_inventory_ledger.md
+CERT_RULES = "cert_dc.v2"           # 認證規則版本：判定規則一改就升號，變更記在 handoff_subsystem_inventory_ledger.md
+                                    # v1（12-19）正式化；v2（12-19 晚）＋前一天日線補判（prev_day_daily）
 FORMAL_SINCE = "2026-12-14"
 FORMAL = RES + "/_trial/_formal.json"
 CERTD = RES + "/_trial/_certified"   # 已認證通過累積檔
@@ -421,6 +422,42 @@ def polyref_all(rows, items, day, pgd_by_day, pg15):
             for k in hs:
                 add(r, "1hour", k, syn.get(k))
     return out
+
+
+def judge_prev_daily(prows, judged, ref, today, asset=None):
+    """2026-12-19 晚 認證缺口（STSY 單查出；MongoDB_Standard_v3「2026-12-19 新增登記之三」）：
+    極低量代號當天 bar 晚一天才有 → 交表只帶前一天日線、沒分時，原本兩邊都不判。
+    prows＝{symbol: 前一天日線 row}；judged＝前一天那晚結果已有 1d 列的代號集合（不重判）；ref＝前一天 Polygon 全市場日線
+    {polygon_ticker: bar}；today＝當晚認證日（待修項目 first_seen）。回 (result 列, 待修項目, 統計)。不打外部。"""
+    rows, items = [], []
+    st = {"checked": 0, "certified": 0, "daily_bad": 0, "no_pg": 0}
+    for s in sorted(prows):
+        if s in judged:
+            continue
+        y = prows[s]
+        d = str(y["date"])[:10]
+        p = ref.get(pg_ticker(s))
+        st["checked"] += 1
+        quote = str(y.get("source") or "") == "yahoo_quote"
+        row = dict(symbol=s, date=d, layer="1d", timestamp="", check="prev_day_daily", rank=None, note="",
+                   category="", reason="")
+        if p is None:
+            st["no_pg"] += 1
+            row.update(status="investigating", basis="前一天日線：沒有第二家")
+        elif (px_eq(y.get("close"), p.get("close")) if quote else bar_eq(y, p)):
+            st["certified"] += 1
+            row.update(status="certified", basis="yahoo+polygon（前一天日線補判）")
+            if quote:
+                add_reason(row, R_QUOTE, CAT_PROV)
+            if not quote and "volume" in diff_fields(y, p):
+                add_reason(row, R_VOL)
+        else:
+            st["daily_bad"] += 1
+            row.update(status="investigating", basis="前一天日線 yahoo≠polygon", category=CAT2)
+            items.append(repair_item(s, (asset or {}).get(s), d, "1d", "", diff_fields(y, p), "日線 yahoo≠polygon",
+                                     CAT2, tier0_approx(y), today))
+        rows.append(row)
+    return rows, items, st
 
 
 def update_certified(old, rows, rl, day, at, reupload=False, rules=CERT_RULES):
@@ -948,6 +985,27 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
                                       reason=row.get("reason", "")))
     log("[每日認證] 前一天 15 分：%s" % json.dumps(st["prev_day"], ensure_ascii=False))
 
+    # 8b. 2026-12-19 晚 前一天日線補判（只有前一天日線、前一天那晚沒判到的代號；讀已存參考檔，不打外部）
+    dd = d_all["date"].astype(str).str[:10]
+    pd_d = max([x for x in set(dd) if x < day] or [None], key=lambda x: x or "")
+    st["prev_daily"] = {"date": pd_d, "checked": 0, "certified": 0, "daily_bad": 0, "no_pg": 0, "skipped": ""}
+    prev_daily_ref = None
+    if pd_d:
+        pres = read_parquet(hf, "%s/_trial/%s/result.parquet" % (RES, pd_d))
+        prev_daily_ref = prev_pg if (pd_d == pday and prev_pg) else load_ref(hf, pd_d)
+        if pres is None:
+            st["prev_daily"]["skipped"] = "前一天沒有認證結果"
+        elif not prev_daily_ref:
+            st["prev_daily"]["skipped"] = "前一天沒有 Polygon 參考檔"
+        else:
+            judged = set(pres[(pres["layer"] == "1d") & (pres["date"].astype(str).str[:10] == pd_d)]["symbol"])
+            prows = {r["symbol"]: r for r in d_all[dd == pd_d].to_dict("records")}
+            pr, pit, pst = judge_prev_daily(prows, judged, prev_daily_ref, day, asset)
+            prev_rows += pr
+            new_items += pit
+            st["prev_daily"].update(pst)
+    log("[每日認證] 前一天日線補判：%s" % json.dumps(st["prev_daily"], ensure_ascii=False))
+
     # 9. 待修清單（累積）
     rl, added, closed = merge_repair(load_repair(hf), new_items, fixed_ids, day)
     sup = close_superseded(rl, day, {r["id"] for r in new_items}) if reupload else 0   # 2026-12-12 重傳重認
@@ -990,6 +1048,8 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
     pgd_by_day = {day: pgd}
     if pday and prev_pg:
         pgd_by_day[pday] = prev_pg
+    if pd_d and prev_daily_ref:
+        pgd_by_day.setdefault(pd_d, prev_daily_ref)
     pref = pd.DataFrame(polyref_all(rows, new_items, day, pgd_by_day, pg15), columns=PREF_COLS)
     # 2026-12-19 已認證通過累積檔
     crows, cst = update_certified(load_certified(hf), rows, rl, day, now_iso(), reupload=reupload)
@@ -1186,6 +1246,7 @@ def main():
            "polygon_ref_rows": len(out["polyref"]),
            "polygon_ref_scope": "所有有問題的列（查證中或第一類／第二類），鍵 symbol＋date＋layer（2026-12-19）",
            "certified_rows": out["stats"].get("certified_ledger"),
+           "prev_daily": out["stats"].get("prev_daily"),      # 2026-12-19 晚 前一天日線補判（cert_dc.v2）
            "upload_sha256": uploads[a.date], "reupload": reup,       # 2026-12-12 重傳判斷
            "files": {"result.parquet": hashlib.sha256(rb).hexdigest(), "queue.parquet": hashlib.sha256(qb).hexdigest(),
                      "polygon_ref.parquet": hashlib.sha256(pb).hexdigest()}}
