@@ -82,20 +82,22 @@ check("delisted successor 空字串擋下", RT.validate_reply("delisted", {"last
 check("不認得的類型擋下", RT.validate_reply("ack", {}, "x") is not None)
 check("source_gap 日期格式不對擋下", RT.validate_reply("source_gap", {"trading_days": ["10/27"]}, "") is not None)
 
-q, u = RT.reply_update(T(round_=2), "unknown", {}, "查無", "2026-10-29T08:00:00-04:00")
+q, u = RT.reply_update(T(round_=2), "unknown", {}, "查無", "2026-10-29T08:00:00-04:00", next_="closed")
 check("回覆條件鎖住給我方、working、同一輪", q == {"_id": T()["_id"], "to": "datacenter", "status": "working", "round": 2}, q)
 check("回覆只 $push replies＋$set status（不碰開單方欄位）",
       set(u) == {"$push", "$set"} and set(u["$push"]) == {"replies"} and u["$set"] == {"status": "replied"}, u)
 check("回覆帶 by／round／美東時間", u["$push"]["replies"]["by"] == "datacenter" and u["$push"]["replies"]["round"] == 2
       and u["$push"]["replies"]["at"].endswith("-04:00"), u)
 try:
-    RT.reply_update(T(), "renamed", {"new_symbol": "X"}, "", "x")
+    RT.reply_update(T(), "renamed", {"new_symbol": "X"}, "", "x", next_="closed")
     check("格式不合的回覆丟例外", False)
 except ValueError:
     check("格式不合的回覆丟例外", True)
 
 # ── 權限與開單 ──
-check("刪除條件寫死 from=datacenter", RT.delete_query("x") == {"_id": "x", "from": "datacenter"})
+_dq = RT.delete_query("x")
+check("刪除條件寫死 from=datacenter＋最後一則 next=closed", _dq["_id"] == "x" and _dq["from"] == "datacenter"
+      and "$expr" in _dq, _dq)
 d = RT.new_ticket("spec_reply", "mongo_tickets-2026-10-28", {"spec": "x"}, "摘要", "2026-10-28T15:00:00-04:00", detail={"a": 1})
 check("開單 _id 以 datacenter- 開頭、確定性", d["_id"] == "datacenter-spec_reply-mongo_tickets-2026-10-28", d["_id"])
 check("開單欄位齊（from/to/status/round/replies）", d["from"] == "datacenter" and d["to"] == "local" and d["status"] == "open"
@@ -108,13 +110,13 @@ check("cannot_verify 有 note 通過", RT.validate_reply("cannot_verify", {}, "�
 check("no_change 沒寫 note 擋下", RT.validate_reply("no_change", {}, " ") is not None)
 check("no_change 有 note 通過", RT.validate_reply("no_change", {}, "拆股表 v11 已有") is None)
 _t = {"_id": "local-x", "round": 2}
-_q, _u = RT.reply_update(_t, "no_change", {}, "n", "2026-11-21T10:00:00-05:00")
+_q, _u = RT.reply_update(_t, "no_change", {}, "n", "2026-11-21T10:00:00-05:00", next_="closed")
 check("no_change 會結案", _u["$set"]["status"] == "replied" and _q["round"] == 2)
-_q, _u = RT.progress_update(_t, "進度", "2026-11-21T10:00:00-05:00")
+_q, _u = RT.progress_update(_t, "進度", "2026-11-21T10:00:00-05:00", next_="datacenter")
 check("progress 不改 status", "$set" not in _u and _u["$push"]["replies"]["kind"] == "progress")
 check("progress 條件鎖 working＋同輪＋給我方", _q == {"_id": "local-x", "to": "datacenter", "status": "working", "round": 2}, _q)
 try:
-    RT.progress_update(_t, " ", "2026-11-21T10:00:00-05:00")
+    RT.progress_update(_t, " ", "2026-11-21T10:00:00-05:00", next_="datacenter")
     check("progress 沒寫 note 擋下", False)
 except ValueError:
     check("progress 沒寫 note 擋下", True)
@@ -132,7 +134,7 @@ check("fetch_done 數字負數／字串／布林擋下", all(RT.validate_reply("
 check("fetch_done 路徑不在 _repair/results/ 擋下",
       RT.validate_reply("fetch_done", dict(_fd, result_dir="_repair/shadow/x"), "n") is not None)
 check("fetch_done job 空擋下", RT.validate_reply("fetch_done", dict(_fd, job=" "), "n") is not None)
-_q, _u = RT.reply_update({"_id": "local-x", "round": 1}, "fetch_done", dict(_fd), "完成", "2026-12-03T16:00:00-05:00")
+_q, _u = RT.reply_update({"_id": "local-x", "round": 1}, "fetch_done", dict(_fd), "完成", "2026-12-03T16:00:00-05:00", next_="closed")
 check("fetch_done 會結案", _u["$set"]["status"] == "replied" and _u["$push"]["replies"]["kind"] == "fetch_done")
 
 # 2026-12-03：fetch_request／空代號不去查 Polygon（12-02 起預審崩潰）
@@ -158,3 +160,34 @@ finally:
 
 print("\n通過 %d／失敗 %d" % (len(PASS), len(FAIL)))
 sys.exit(1 if FAIL else 0)
+
+
+# 2026-12-21：next 必填（Jun 定的規則）
+for _bad in (None, "", "Local", "done"):
+    try:
+        RT.reply_update({"_id": "local-x", "round": 1}, "no_change", {}, "n", "x", next_=_bad)
+        check("reply 的 next=%r 擋下" % (_bad,), False)
+    except ValueError:
+        check("reply 的 next=%r 擋下" % (_bad,), True)
+try:
+    RT.progress_update({"_id": "local-x", "round": 1}, "進度", "x")
+    check("progress 沒給 next 擋下", False)
+except TypeError:
+    check("progress 沒給 next 擋下", True)
+_q, _u = RT.reply_update({"_id": "local-x", "round": 1}, "no_change", {}, "n", "x", next_="jun")
+check("next 寫在回覆頂層", _u["$push"]["replies"]["next"] == "jun" and "next" not in _u["$push"]["replies"]["body"])
+_q, _u = RT.progress_update({"_id": "local-x", "round": 1}, "進度", "x", next_="datacenter")
+check("progress 也帶頂層 next", _u["$push"]["replies"]["next"] == "datacenter")
+check("自動預審寫 closed", RT.AUTO_NEXT == "closed")
+check("輪到誰：沒回覆＝收單方", RT.last_next({"to": "local", "replies": []}) == "local")
+check("輪到誰：只看最後一則頂層", RT.last_next({"replies": [{"next": "closed"}, {"next": "datacenter"}]}) == "datacenter")
+check("輪到誰：相容 body.next 舊回覆", RT.last_next({"replies": [{"body": {"next": "local"}}]}) == "local")
+check("輪到誰：舊單沒寫＝None 不推算", RT.last_next({"replies": [{"body": {}}]}) is None)
+_q, _u = RT.withdraw_update("datacenter-x", "開錯", "x")
+check("撤單只限自己開的單、寫 next=closed", _q == {"_id": "datacenter-x", "from": "datacenter"}
+      and _u["$push"]["replies"]["next"] == "closed")
+try:
+    RT.withdraw_update("datacenter-x", " ", "x")
+    check("撤單沒寫原因擋下", False)
+except ValueError:
+    check("撤單沒寫原因擋下", True)

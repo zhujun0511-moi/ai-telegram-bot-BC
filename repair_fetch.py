@@ -462,7 +462,7 @@ def ticket_progress(mongo, job, note, body=None):
     t = mongo.find_one(DB, TICKETS, {"_id": tid})
     if not t or t.get("status") != "working" or t.get("to") != "datacenter":
         return False
-    q, u = progress_update(t, note, now_iso(), body)
+    q, u = progress_update(t, note, now_iso(), body, next_="datacenter")   # 2026-12-21：補抓還在我方手上
     return mongo.update_one(DB, TICKETS, q, u).modified_count == 1
 
 

@@ -8,9 +8,12 @@ Mongo 鑰匙：環境變數 MONGO_URI，沒有就讀本機備援鑰匙檔（只�
 用法：
   python tickets_cli.py list [--all]                      待處理的單（--all＝全部）
   python tickets_cli.py show <_id>
-  python tickets_cli.py reply <_id> --kind renamed --body '{"new_symbol":"XYZ","effective":"2026-10-27","identity_version":3}' --note "..."
+  python tickets_cli.py reply <_id> --kind renamed --body '{"new_symbol":"XYZ","effective":"2026-10-27","identity_version":3}' --note "..." --next closed
+  python tickets_cli.py note <_id> --note "..." --next datacenter
   python tickets_cli.py open --type spec_reply --key <鍵> --summary "..." [--subject JSON] [--detail-file 檔.json] [--to local]
-  python tickets_cli.py delete <_id>                      只能刪數據中心自己開的單
+  python tickets_cli.py delete <_id> [--withdraw "原因"]  只能刪數據中心自己開的單，且最後一則 next=closed；
+                                                          --withdraw＝撤單：先寫一則 next=closed 的說明再刪
+2026-12-21（Jun 定的規則）：reply／note 的 --next 必填（local／datacenter／jun／closed），沒有預設值；list 顯示「輪到誰」。
 Python 3.9 相容。
 """
 import argparse
@@ -29,17 +32,21 @@ def _mongo():
 def _line(d):
     sub = d.get("subject") or {}
     rv = d.get("dc_review") or {}
-    return "%-48s %-6s→%-10s %-9s 第%s輪 %s %s｜預審：%s" % (
-        d["_id"], d.get("from"), d.get("to"), d.get("status"), d.get("round"), d.get("type"),
+    return "%-48s %-6s→%-10s %-9s 第%s輪 輪到:%-10s %s %s｜預審：%s" % (
+        d["_id"], d.get("from"), d.get("to"), d.get("status"), d.get("round"), RT.last_next(d) or "（舊單未寫）",
+        d.get("type"),
         sub.get("symbol") or "", (rv.get("suggest") or "-") + ("（%s）" % rv["reason"] if rv.get("reason") else ""))
 
 
 def cmd_list(a):
     m = _mongo()
     q = {} if a.all else {"$or": [{"to": RT.ME, "status": {"$in": ["open", "working"]}},
-                                  {"from": RT.ME, "status": "replied"}]}
+                                  {"from": RT.ME}]}       # 2026-12-21：自己開的單全列，再照「輪到誰」篩
     n = 0
     for d in m.find(RT.DB, RT.COL, q, sort=("created_at", 1)):
+        if not a.all and d.get("from") == RT.ME and d.get("status") != "replied" \
+                and RT.last_next(d) not in (RT.ME, "closed"):
+            continue                                       # 自己開的單：本地端已回、或寫了 datacenter／closed 才列
         print(_line(d))
         n += 1
     print("共 %d 張" % n)
@@ -63,7 +70,7 @@ def cmd_reply(a):
     if d.get("status") != "working":
         sys.exit("⛔ 單子狀態是 %s，不能回覆" % d.get("status"))
     body = json.loads(a.body) if a.body else {}
-    q, u = RT.reply_update(d, a.kind, body, a.note, RT.now_et_iso())
+    q, u = RT.reply_update(d, a.kind, body, a.note, RT.now_et_iso(), next_=a.next)
     r = m.update_one(RT.DB, RT.COL, q, u)
     print("✅ 已回覆 %s（%s）" % (a.id, a.kind) if r.modified_count == 1 else "⛔ 沒寫進去（單子狀態或輪次已變）")
 
@@ -82,7 +89,7 @@ def cmd_note(a):
     if d.get("status") != "working":
         sys.exit("⛔ 單子狀態是 %s，不能寫進度" % d.get("status"))
     body = json.loads(a.body) if a.body else {}
-    q, u = RT.progress_update(d, a.note, RT.now_et_iso(), body)
+    q, u = RT.progress_update(d, a.note, RT.now_et_iso(), body, next_=a.next)
     r = m.update_one(RT.DB, RT.COL, q, u)
     print("✅ 已寫進度 %s（維持 working）" % a.id if r.modified_count == 1 else "⛔ 沒寫進去（單子狀態或輪次已變）")
 
@@ -103,8 +110,20 @@ def cmd_open(a):
 
 
 def cmd_delete(a):
-    r = _mongo().delete_one(RT.DB, RT.COL, RT.delete_query(a.id))
-    print("✅ 已刪 %s" % a.id if r.deleted_count == 1 else "⛔ 沒刪（不存在，或不是數據中心開的單）")
+    m = _mongo()
+    if a.withdraw:
+        q, u = RT.withdraw_update(a.id, a.withdraw, RT.now_et_iso())
+        if m.update_one(RT.DB, RT.COL, q, u).modified_count != 1:
+            sys.exit("⛔ 撤單說明沒寫進去（不存在，或不是數據中心開的單）")
+        print("✅ 已寫撤單說明（next=closed）%s" % a.id)
+    r = m.delete_one(RT.DB, RT.COL, RT.delete_query(a.id))
+    if r.deleted_count == 1:
+        print("✅ 已刪 %s" % a.id)
+    else:
+        d = m.find_one(RT.DB, RT.COL, {"_id": a.id})
+        why = "不存在" if not d else ("不是數據中心開的單" if d.get("from") != RT.ME else
+                                    "最後一則不是 next=closed（輪到：%s）；要撤單請加 --withdraw \"原因\"" % RT.last_next(d))
+        print("⛔ 沒刪：%s" % why)
 
 
 def main():
@@ -123,11 +142,13 @@ def main():
     p.add_argument("--kind", required=True, choices=sorted(RT.REPLY_KINDS))
     p.add_argument("--body", default="")
     p.add_argument("--note", default="")
+    p.add_argument("--next", required=True, choices=RT.NEXT_VALUES)
     p.set_defaults(fn=cmd_reply)
     p = sp.add_parser("note")
     p.add_argument("id")
     p.add_argument("--note", required=True)
     p.add_argument("--body", default="")
+    p.add_argument("--next", required=True, choices=RT.NEXT_VALUES)
     p.set_defaults(fn=cmd_note)
     p = sp.add_parser("open")
     p.add_argument("--type", required=True)
@@ -139,6 +160,7 @@ def main():
     p.set_defaults(fn=cmd_open)
     p = sp.add_parser("delete")
     p.add_argument("id")
+    p.add_argument("--withdraw", default="")
     p.set_defaults(fn=cmd_delete)
     a = ap.parse_args()
     a.fn(a)

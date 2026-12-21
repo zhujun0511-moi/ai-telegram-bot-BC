@@ -48,6 +48,25 @@ NOTE_REQUIRED = ("unknown", "cannot_verify", "no_change", "fetch_done")
 FETCH_DONE_COUNTS = ("items", "ok", "partial", "missing", "credits")
 PROGRESS_KIND = "progress"                       # 只追加進度說明、status 維持 working（不在 REPLY_KINDS）
 DELISTED_REASONS = ("acquired", "merged", "spun_off", "deregistered", "exchange_delist")
+# 2026-12-21（Jun 定的規則；登記 MongoDB_Standard_v3「2026-12-21 新增登記」）：每則回覆頂層必填 next，
+#   沒有預設值、不推算；輪到誰只看最後一則；closed＝結案；開單方只能刪最後一則 next=closed 的單。
+NEXT_VALUES = ("local", "datacenter", "jun", "closed")
+AUTO_NEXT = "closed"                             # 自動預審（source_gap）查完即辦完（Jun 12-21 確認）
+
+
+def check_next(next_):
+    if next_ not in NEXT_VALUES:
+        raise ValueError("next 必填，只能是 %s（收到 %r）" % ("／".join(NEXT_VALUES), next_))
+
+
+def last_next(ticket):
+    """輪到誰：最後一則的 next（頂層優先、其次 body.next，相容 12-19～12-21 我方寫在 body 的舊回覆）；
+    沒有回覆＝收單方；最後一則沒寫＝None（舊單，不推算）。"""
+    reps = ticket.get("replies") or []
+    if not reps:
+        return ticket.get("to")
+    r = reps[-1]
+    return r.get("next") or (r.get("body") or {}).get("next")
 
 
 def now_et_iso():
@@ -98,33 +117,49 @@ def validate_reply(kind, body, note):
     return None
 
 
-def reply_update(ticket, kind, body, note, at):
-    """回 (條件, 更新)：只追加一則回覆＋改 status。條件鎖住「給我方的、working、同一輪」，不會蓋到別輪或別人的單。"""
+def reply_update(ticket, kind, body, note, at, *, next_):
+    """回 (條件, 更新)：只追加一則回覆＋改 status。條件鎖住「給我方的、working、同一輪」，不會蓋到別輪或別人的單。
+    next_ 必填（2026-12-21）。"""
     err = validate_reply(kind, body, note)
     if err:
         raise ValueError(err)
+    check_next(next_)
     rnd = int(ticket.get("round") or 1)
     q = {"_id": ticket["_id"], "to": ME, "status": "working", "round": rnd}
-    u = {"$push": {"replies": {"by": ME, "at": at, "round": rnd, "kind": kind, "body": body or {}, "note": note or ""}},
+    u = {"$push": {"replies": {"by": ME, "at": at, "round": rnd, "kind": kind, "body": body or {}, "note": note or "",
+                                   "next": next_}},
          "$set": {"status": "replied"}}
     return q, u
 
 
-def progress_update(ticket, note, at, body=None):
+def progress_update(ticket, note, at, body=None, *, next_):
     """回 (條件, 更新)：只追加一則進度說明（kind=progress），status 維持 working、不結案。
-    條件鎖住「給我方的、working、同一輪」；note 必填。"""
+    條件鎖住「給我方的、working、同一輪」；note 必填；next_ 必填（2026-12-21）。"""
     if not (note or "").strip():
         raise ValueError("progress 必須寫 note")
+    check_next(next_)
     rnd = int(ticket.get("round") or 1)
     q = {"_id": ticket["_id"], "to": ME, "status": "working", "round": rnd}
     u = {"$push": {"replies": {"by": ME, "at": at, "round": rnd, "kind": PROGRESS_KIND, "body": body or {},
-                               "note": note}}}
+                               "note": note, "next": next_}}}
+    return q, u
+
+
+def withdraw_update(ticket_id, note, at):
+    """回 (條件, 更新)：開單方撤單前追加一則 next=closed 的說明（2026-12-21 Jun：撤單先寫 closed 再刪）。只限自己開的單。"""
+    if not (note or "").strip():
+        raise ValueError("撤單必須寫 note（原因）")
+    q = {"_id": ticket_id, "from": ME}
+    u = {"$push": {"replies": {"by": ME, "at": at, "kind": PROGRESS_KIND, "body": {}, "note": note, "next": "closed"}}}
     return q, u
 
 
 def delete_query(ticket_id):
-    """只刪自己開的單（規格 §3-6：同一帳號擋不住越權刪除，條件寫死在這裡）。"""
-    return {"_id": ticket_id, "from": ME}
+    """只刪自己開的單（規格 §3-6：同一帳號擋不住越權刪除，條件寫死在這裡）；
+    2026-12-21 起還要最後一則回覆頂層 next=closed（防止誤刪沒辦完的單）。"""
+    return {"_id": ticket_id, "from": ME,
+            "$expr": {"$let": {"vars": {"last": {"$arrayElemAt": [{"$ifNull": ["$replies", []]}, -1]}},
+                               "in": {"$eq": ["$$last.next", "closed"]}}}}
 
 
 def new_ticket(type_, key, subject, summary, at, evidence=None, detail=None, to=PEER):
@@ -273,7 +308,7 @@ def run(dry_run=False, log=print):
                   "reason": reason, "facts": facts}
         mongo.update_one(DB, COL, {"_id": t["_id"], "to": ME}, {"$set": {"dc_review": review}})
         if auto:
-            q, u = reply_update(t, auto[0], auto[1], auto[2], now_et_iso())
+            q, u = reply_update(t, auto[0], auto[1], auto[2], now_et_iso(), next_=AUTO_NEXT)
             if mongo.update_one(DB, COL, q, u).modified_count == 1:
                 n_auto += 1
                 continue
