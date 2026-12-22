@@ -42,13 +42,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install dependencies   # 2026-12-22 移到測試之前：test_trade_recon 會載入健康報告，需要 requests（12-13 起排程全敗）
+        run: pip install pymongo requests pytz huggingface_hub
+
       - name: Offline tests
         run: |
           python tests/test_listing_events.py
           python tests/test_trade_recon.py
-
-      - name: Install dependencies
-        run: pip install pymongo requests pytz huggingface_hub
 
       - name: Run
         env:
