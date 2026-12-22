@@ -335,7 +335,9 @@ def freshness_section(mongo_client):
                 items = "、".join(f"{p['ticker']}({','.join(p.get('codes') or [])})" for p in ps)
             else:
                 items = "、".join(f"{p['ticker']}({p.get('n_before')}→{p.get('n_after')})" for p in ps)
-            lines.append(f"🧪 日線閘門 {_D_GATE_LABEL.get(action, action)} {len(ps)} 支：{items}")
+            # 2026-12-22 Jun：會拉紅燈的一律 🔴 開頭（原全用 🧪，內文看不出紅燈在哪）；剪齊上市日只是自動修正，保持 🧪
+            mark = "🧪" if action == "trimmed_to_list_date" else "🔴"
+            lines.append(f"{mark} 日線閘門 {_D_GATE_LABEL.get(action, action)} {len(ps)} 支：{items}")
     return lines, alarm
 
 
@@ -523,6 +525,33 @@ def cert_state_lines(dc, ra):
     return lines, alarm
 
 
+_MARKS = ("🔴", "⚠️", "❌")
+
+
+def _alarm_lines(sec):
+    """拉了紅燈的那段 → 帶標記（🔴／⚠️／❌）的行，🔴 排前面；都沒有就回該段第一行（保底，不讓原因空白）。"""
+    hit = [x for x in sec if x.lstrip().startswith(_MARKS)]
+    hit.sort(key=lambda x: not x.lstrip().startswith("🔴"))
+    return hit or sec[:1]
+
+
+def headline(reasons, top=3, width=60):
+    """純函數：[(段名, 行)] → 標題的紅燈句，例「🔴 1 項需注意：資料新鮮度｜日線閘門 …」。最多列 top 項，其餘寫「另 N 項見內文」。"""
+    if not reasons:
+        return "🔴 有項目需注意"
+    items = []
+    for title, line in reasons[:top]:
+        t = line.strip()
+        for m in _MARKS + ("🟢", "🧪"):
+            t = t.replace(m, "", 1) if t.startswith(m) else t
+        t = t.strip()
+        if len(t) > width:
+            t = t[:width] + "…"
+        items.append(f"{title}｜{t}")
+    more = f"；另 {len(reasons) - top} 項見內文" if len(reasons) > top else ""
+    return f"🔴 {len(reasons)} 項需注意：" + "；".join(items) + more
+
+
 def main() -> int:
     if not GH.has_token():
         print("❌ GH_TOKEN 未設定，無法查詢")
@@ -610,6 +639,9 @@ def main() -> int:
         if samples:
             tail += "\n" + "\n".join(samples)
     msg = f"【GitHub Actions｜BC.p】\n{head}\n{body}\n{tail}"
+    reasons = []          # 2026-12-22 Jun：標題寫出「需要注意什麼」→ [(段名, 拉紅燈的那行)]
+    if over:
+        reasons.append(("GitHub Actions", head))
 
     # ── 2026-12-22：【GitHub 模塊】只報出錯（失敗／該跑沒跑／被停用／倉庫太久沒提交）；不需 Mongo ──
     other_alarm = False
@@ -619,6 +651,8 @@ def main() -> int:
     except Exception as e:
         sec, alarm = [f"⚠️ 讀取失敗：{type(e).__name__}: {str(e)[:100]}"], True
     other_alarm = other_alarm or alarm
+    if alarm:
+        reasons += [("GitHub 模塊", x) for x in _alarm_lines(sec)]
     msg += "\n\n【GitHub 模塊】\n" + "\n".join(sec)
 
     # ── 2026-10-02：GCP VM + Mongo Atlas（合併成同一則每日用量報告）──
@@ -632,15 +666,18 @@ def main() -> int:
                 except Exception as e:
                     sec, alarm = [f"⚠️ 讀取失敗：{type(e).__name__}: {str(e)[:100]}"], True
                 other_alarm = other_alarm or alarm
+                if alarm:
+                    reasons += [(title, x) for x in _alarm_lines(sec)]
                 msg += f"\n\n【{title}】\n" + "\n".join(sec)
         except Exception as e:
             msg += f"\n\n⚠️ GCP/Mongo 段略過：{type(e).__name__}"
             other_alarm = True
+            reasons.append(("GCP/Mongo", f"段略過：{type(e).__name__}"))
     else:
         msg += "\n\n⚠️ MONGO_URI 未設，GCP/Mongo 段略過"
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-    alert = "🔴 有項目需注意" if (over or other_alarm) else "🟢 全部正常"
+    alert = headline(reasons) if (over or other_alarm) else "🟢 全部正常"
     msg = f"📊 每日健康報告 {today}｜{alert}\n\n{msg}"
     print(msg)
 
