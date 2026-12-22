@@ -73,6 +73,19 @@ check("公開 46 天要提醒", W.repo_line("o/BC", {"private": False, "last_com
 check("公開 10 天不提醒", W.repo_line("o/BC", {"private": False, "last_commit": iso(10)}, NOW) is None)
 check("私有不管", W.repo_line("o/BC.p", {"private": True, "last_commit": iso(90)}, NOW) is None)
 
+# 讀不到檔 → 從 schedule 紀錄推間隔
+def sch(hs): return [dict(run(h, "success"), event="schedule") for h in hs]
+check("每天 8 筆（七個星期幾）＝36", W.infer_hours(sch([24 * d for d in range(8)])) == 36)
+wk = [h for h in (24 * d for d in range(15)) if (NOW - dt.timedelta(hours=h)).weekday() in (1, 2, 3, 4, 5)]
+check("週二～六＝100", W.infer_hours(sch(wk)) == 100, W.infer_hours(sch(wk)))
+check("才 4 天＝保守 100", W.infer_hours(sch([0, 24, 48, 72])) == 100)
+check("一天兩次＝36", W.infer_hours(sch([12 * i for i in range(16)])) == 36)
+check("每週＝204", W.infer_hours(sch([168 * i for i in range(4)])) == 204)
+check("最近一筆 60 天前＝排程已拿掉＝None", W.infer_hours(sch([24 * (60 + d) for d in range(8)]), NOW) is None)
+check("最近一筆 2 天前＝照推", W.infer_hours(sch([24 * (2 + d) for d in range(8)]), NOW) == 36)
+check("少於 3 筆＝None", W.infer_hours(sch([0, 24])) is None)
+check("只有手動紀錄＝None", W.infer_hours([dict(run(h, "success"), event="workflow_dispatch") for h in range(0, 100, 24)]) is None)
+
 # 彙整
 l, a = W.build_section([("o/BC", "A", []), ("o/BC.p", "B", [])], [], [])
 check("全正常一行", l == ["🟢 2 個模塊，全部正常"] and a is False, l)

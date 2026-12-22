@@ -11,6 +11,8 @@ workflow_watch.py — 每日健康報告【GitHub 模塊】段（2026-12-22 新�
   3. 被停用（含 GitHub 自動停用），且不在 RETIRED 退役名單。
   4. 公開倉庫太久沒提交：GitHub 會在 60 天沒活動時自動停掉排程；≥45 天就提醒。
 
+讀不到 workflow 檔（BC.p 權杖無 Contents 讀取，HTTP 403；2026-12-22 Jun 選甲）→ 改從過去的 schedule 執行紀錄推間隔
+（infer_hours）；推不出來（沒有 schedule 紀錄＝手動／外部觸發）就只檢查失敗，不另報。
 新模塊不用登記：有排程就自動在監控裡。只有「沒排程、靠外部觸發」的才要寫進 EXTERNAL，
 退役的才寫進 RETIRED。純函數 check_workflow／repo_line 可離線測試；collect() 才連網（經 courier.github）。
 """
@@ -73,6 +75,29 @@ def cron_interval_hours(cron):
     if n >= 2:
         return 100
     return 204
+
+
+INFER_RECENT_DAYS = 30
+
+
+def infer_hours(runs, now=None):
+    """沒有 workflow 檔時：從 schedule 事件的執行紀錄推應有間隔（小時）。少於 3 筆回 None。
+    最近一筆 schedule 已超過 30 天＝當作排程已拿掉（如 BC.p snapshot_daily 10 月改手動），回 None；
+    真的無聲停掉的，停掉後 30 天內每天都已被報過。
+    相鄰間隔中位數 ≤30h：七個星期幾都出現過＝每天 36，否則當多日 100（保守，不在週一誤報）；
+    ≤8 天＝每週 204；更久＝每月 768。"""
+    ts = sorted(t for t in (_t(r.get("created_at")) for r in runs if r.get("event") == "schedule") if t)
+    if len(ts) < 3:
+        return None
+    if now is not None and (now - ts[-1]).days > INFER_RECENT_DAYS:
+        return None
+    gaps = sorted((b - a).total_seconds() / 3600 for a, b in zip(ts, ts[1:]))
+    med = gaps[len(gaps) // 2]
+    if med <= 30:
+        return 36 if len({t.weekday() for t in ts}) >= 7 else 100
+    if med <= 8 * 24:
+        return 204
+    return 32 * 24
 
 
 def expected_hours(path, yml_text):
@@ -166,14 +191,16 @@ def collect(now=None):
         for wf in wfs:
             if not (wf.get("path") or "").startswith(".github/workflows/"):
                 continue                      # dynamic/* 等內建流程不管
-            runs, e1 = GH.workflow_runs(repo, wf["id"])
+            runs, e1 = GH.workflow_runs(repo, wf["id"], 50)
             if e1:
                 errors.append("讀不到 %s %s 的執行紀錄（%s）" % (short, wf.get("name"), e1))
                 continue
             yml, e2 = GH.file_text(repo, wf["path"])
-            if e2 and (wf["path"].rsplit("/", 1)[-1] not in EXTERNAL):
-                errors.append("讀不到 %s %s 的排程（%s），只檢查失敗" % (short, wf.get("name"), e2))
-            results.append((repo, wf.get("name") or wf["path"], check_workflow(wf, runs, expected_hours(wf["path"], yml), now)))
+            exp = expected_hours(wf["path"], yml)
+            if e2 and exp is None:
+                exp = infer_hours(runs, now)  # 讀不到檔 → 從 schedule 紀錄推
+                print("[workflow_watch] %s %s 讀不到檔（%s），由執行紀錄推間隔＝%s" % (short, wf.get("name"), e2, exp))
+            results.append((repo, wf.get("name") or wf["path"], check_workflow(wf, runs, exp, now)))
         act, e3 = GH.repo_activity(repo)
         line = repo_line(repo, act, now)
         if line:
