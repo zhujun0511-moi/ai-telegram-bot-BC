@@ -611,8 +611,17 @@ def main() -> int:
             tail += "\n" + "\n".join(samples)
     msg = f"【GitHub Actions｜BC.p】\n{head}\n{body}\n{tail}"
 
-    # ── 2026-10-02：GCP VM + Mongo Atlas（合併成同一則每日用量報告）──
+    # ── 2026-12-22：【GitHub 模塊】只報出錯（失敗／該跑沒跑／被停用／倉庫太久沒提交）；不需 Mongo ──
     other_alarm = False
+    try:
+        import workflow_watch as WW
+        sec, alarm = WW.collect()
+    except Exception as e:
+        sec, alarm = [f"⚠️ 讀取失敗：{type(e).__name__}: {str(e)[:100]}"], True
+    other_alarm = other_alarm or alarm
+    msg += "\n\n【GitHub 模塊】\n" + "\n".join(sec)
+
+    # ── 2026-10-02：GCP VM + Mongo Atlas（合併成同一則每日用量報告）──
     if _uri:
         try:
             _mc = None   # 2026-10-16：連線在門內（courier.mongo），這裡不再持有用戶端

@@ -174,3 +174,50 @@ def dispatch_chain_step(wf, alias, repo, inputs, ref="main"):
     run_cfet_fanout 原呼叫不帶 ref（＝GITHUB_REF_NAME 或 main）→ 傳 ref=None。"""
     from courier.outbound import dispatch_workflow
     return dispatch_workflow(wf, token=chain_token(alias), repo=repo, ref=ref, inputs=inputs)
+
+
+# ── 2026-12-22 每日健康報告【GitHub 模塊】用（Jun「只報出錯」）：唯讀查詢，失敗回 (None, 錯誤字串) ──
+def _get_json(path, params=None):
+    try:
+        r = requests.get(f"{GH_API}{path}", headers=_headers(), params=params or {}, timeout=20)
+    except Exception as e:
+        return None, type(e).__name__
+    if r.status_code != 200:
+        return None, "HTTP %d" % r.status_code
+    return r.json(), ""
+
+
+def list_workflows(repo):
+    """→ ([{id, name, path, state}], err)。"""
+    j, err = _get_json(f"/repos/{repo}/actions/workflows", {"per_page": 100})
+    return ((j or {}).get("workflows") or []), err
+
+
+def workflow_runs(repo, wf_id, n=30):
+    """→ (最近 n 個 run，新到舊, err)。"""
+    j, err = _get_json(f"/repos/{repo}/actions/workflows/{wf_id}/runs", {"per_page": n})
+    return ((j or {}).get("workflow_runs") or []), err
+
+
+def file_text(repo, path):
+    """倉庫檔案文字（預設分支）→ (text, err)。"""
+    import base64
+    j, err = _get_json(f"/repos/{repo}/contents/{path}")
+    if j is None:
+        return "", err
+    try:
+        return base64.b64decode(j.get("content") or "").decode("utf-8", "replace"), ""
+    except Exception as e:
+        return "", type(e).__name__
+
+
+def repo_activity(repo):
+    """→ ({private, pushed_at, last_commit}, err)。last_commit＝預設分支最新提交時間（ISO）。"""
+    j, err = _get_json(f"/repos/{repo}")
+    if j is None:
+        return None, err
+    c, err2 = _get_json(f"/repos/{repo}/commits", {"per_page": 1})
+    last = ""
+    if c:
+        last = ((c[0].get("commit") or {}).get("committer") or {}).get("date") or ""
+    return {"private": bool(j.get("private")), "pushed_at": j.get("pushed_at") or "", "last_commit": last}, err2
