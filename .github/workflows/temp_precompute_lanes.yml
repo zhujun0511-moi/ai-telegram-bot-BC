@@ -6,6 +6,7 @@ name: TEMP Precompute Lanes (臨時：第二期指標＋關鍵位置，做完就
 # 分工：每條線只做「組號 % 線數 == 線號」的股票 → 各線寫的組檔互不重疊，不會互相覆蓋。
 # 每條線時限到就把做完的上傳＋記帳，沒做完的由下一輪接著做（最後一步自動再觸發，最多 round_max 輪）。
 # 兩期（2026-12-23 Jun）：phase=p1＝ind_v2 全部＋kl 月週日時（先跑）；p1 讀回核對後，再手動觸發 phase=p2＝只算 kl 15 分鐘。
+# 第一期全部線剩 0 支 → 最後一步自動用 next_bundle 開第二期（Jun 12-23「肯定要做第二期」）。
 # 15 條線：GitHub 免費帳號全帳號同時最多 20 個 job，留 5 個給夜間鏈與考試佇列。
 # 與考試佇列 swing_exam_queue.yml 完全分開（獨立併發組、不讀寫佇列）。
 # 程式在私有 dataset 的程式包（指紋釘死，不用 latest）；日誌只印支數／秒數、不印價格。
@@ -36,6 +37,9 @@ on:
       round_max:
         description: "最多幾輪"
         default: "6"
+      next_bundle:
+        description: "第一期全部做完後自動開第二期用的程式包（完整 64 碼；空＝不自動開）"
+        default: "b33365d3bacaa3ea93ea8814af1ea9567aaba3be0a6a5b6e21541b5b071b34e3"
 
 permissions:
   contents: read
@@ -106,7 +110,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ROUND: ${{ inputs.round }}
-          ROUND_MAX: ${{ inputs.round_max }}
+          ROUND_MAX: "12"          # 2026-12-23 實測 GitHub 機器比本機慢約一倍，每期約需 5 輪 → 固定 12（輸入值不再用）
+          PHASE: ${{ inputs.phase }}
+          NEXT_BUNDLE: ${{ inputs.next_bundle }}
         run: |
           todo="["; sep=""
           for f in left/left_*.txt; do
@@ -115,8 +121,17 @@ jobs:
           done
           todo="$todo]"
           echo "還沒做完的線：$todo（第 $ROUND 輪／最多 $ROUND_MAX 輪）"
-          if [ "$todo" = "[]" ]; then echo "全部做完"; exit 0; fi
+          if [ "$todo" = "[]" ]; then
+            echo "這一期全部做完（$PHASE）"
+            if [ "$PHASE" = "p1" ] && [ -n "$NEXT_BUNDLE" ]; then     # Jun 12-23「肯定要做第二期」→ 第一期做完自動開第二期
+              gh workflow run temp_precompute_lanes.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+                -f bundle="$NEXT_BUNDLE" -f phase=p2 -f lanes="${{ inputs.lanes }}" \
+                -f lane_list="[$(seq -s, 0 $(( ${{ inputs.lanes }} - 1 )))]" -f round=1 -f next_bundle=""
+              echo "已自動開第二期"
+            fi
+            exit 0
+          fi
           if [ "$ROUND" -ge "$ROUND_MAX" ]; then echo "已到最多輪數，停（交人工看）"; exit 0; fi
           gh workflow run temp_precompute_lanes.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
             -f bundle="${{ inputs.bundle }}" -f phase="${{ inputs.phase }}" -f lanes="${{ inputs.lanes }}" -f lane_list="$todo" \
-            -f round="$((ROUND + 1))" -f round_max="$ROUND_MAX"
+            -f round="$((ROUND + 1))" -f round_max="$ROUND_MAX" -f next_bundle="$NEXT_BUNDLE"
