@@ -5,7 +5,7 @@ requeue.py — 擺動點考試佇列消化器的「自我觸發」（2026-10-18 
 swing_exam_queue.yml 最後一步（不論考試成敗都執行）：讀考官留下的旗標
 `_code/exam/_queue_next.txt`（1＝佇列還有待考卷）→ 經門 courier/outbound.dispatch_workflow 觸發
 swing_exam_queue.yml 自己（同倉庫、GITHUB_TOKEN；workflow_dispatch 是 GitHub 允許自我觸發的例外）。
-旗標不存在（考試步驟中途被關）＝不觸發，交給 cron-job.org 每 2 小時備援。佇列內容本身在私有 dataset，本檔看不到。
+旗標不存在（考試步驟中途被關）＝不觸發，交給 cron-job.org 每 3 小時備援（12-23 更正，原寫 2 小時）。佇列內容本身在私有 dataset，本檔看不到。
 Python 3.9 相容。
 """
 import os
