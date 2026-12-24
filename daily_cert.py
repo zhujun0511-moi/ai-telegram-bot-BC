@@ -33,6 +33,10 @@ daily_cert.py — 每日上傳認證（2026-12-06，本地 ADR-086；Jun「照�
      ⚠️ 不得往 `_daily_result/<日>/` 寫（本地端優先讀它，會蓋過 _trial；雷區 2026-12-19）。manifest 改 trial:false＋formal_since＋cert_rules；
      result 加 certified／cert_rules 兩欄；polygon_ref.parquet 擴大到所有有問題的列（鍵 symbol＋date＋layer，分時一對多帶 timestamp）；
      新累積檔 `_certified/certified.parquet`（每晚通過的＋評理確認 Yahoo 正確的；只增改不刪）；一次性宣告 `_formal.json`。
+  ➕ 2026-12-24 三點＋修補回報（工單 daily_cert ③；Jun「照范围开工」；登記 MongoDB_Standard_v3「2026-12-24 新增登記」）：
+     待修清單期限改為問題日＋60 天；加 category_code／reason_code／tier0／tier0_basis 欄；第 0 層改讀本地正式名單 `_tier0/<月>/`
+     （沒有才用近似）；每晚順便核對本地修補回報 `_repair_upload/<日>/`（以 Polygon 為尺、同認證容差；通過→closed＋
+     local_refetch_ok／local_td_ok），回執寫 `_trial/_repair_upload_log/<日>.json`。
 公開 repo：日誌只印數量，不印代號、不印價格。Python 3.9 相容。
 """
 import argparse
@@ -319,7 +323,16 @@ REPAIR_DAYS = 60
 TIER0_CLOSE, TIER0_VOL = 5.0, 1000000   # 第 0 層近似（當日收盤／當日量；本地正式定義＝20 日均量，名單待本地提供）
 RL_COLS = ["id", "symbol", "asset", "entity_id", "date", "layer", "bar_time", "fields", "reason", "category",
            "tier0_approx", "first_seen", "deadline", "status", "attempts", "last_attempt", "outcome",
-           "td_file", "outcome_detail"]      # 末兩欄：2026-12-09 P2 評理（MongoDB_Standard_v3「2026-12-09 新增登記」）
+           "td_file", "outcome_detail",      # 末兩欄：2026-12-09 P2 評理（MongoDB_Standard_v3「2026-12-09 新增登記」）
+           "category_code", "reason_code", "tier0", "tier0_basis"]   # 2026-12-24 三點＋正式第 0 層（「2026-12-24 新增登記」）
+CATEGORY_CODE = {CAT1: "c1", CAT2: "c2"}
+REASON_CODE = {R_HL: "intraday_outside_daily", "15 分 yahoo≠polygon": "intraday_yahoo_ne_polygon",
+               "日線 yahoo≠polygon": "daily_yahoo_ne_polygon", "日線收盤 yahoo≠td": "daily_close_yahoo_ne_td"}
+T0_DIR = "_tier0"                       # 2026-12-24 本地正式第 0 層名單 `_tier0/<月>/`（不得放 _daily_upload/ 下）
+RU, RU_LOG = "_repair_upload", RES + "/_trial/_repair_upload_log"   # 2026-12-24 本地修補回報＋數據中心回執
+RU_COLS = ["id", "source", "open", "high", "low", "close", "volume", "note"]
+RU_OK = {"yahoo": "local_refetch_ok", "td": "local_td_ok"}
+_T0 = {"set": None, "basis": "approx"}  # 當晚認證用的第 0 層名單（run() 開頭載入；None＝退回近似）
 
 
 def hl_exceed(day_row, bars):
@@ -365,6 +378,67 @@ def tier0_approx(y):
         return float(y["close"]) >= TIER0_CLOSE and float(y.get("volume") or 0) >= TIER0_VOL
     except (TypeError, ValueError, KeyError):
         return False
+
+
+def is_tier0(s, y):
+    """2026-12-24：有本地正式名單就按代號查；沒有才退回近似（y 為 None 時近似一律 False）。"""
+    if _T0["set"] is not None:
+        return s in _T0["set"]
+    return tier0_approx(y) if y is not None else False
+
+
+def pick_tier0(files, day):
+    """`_tier0/<YYYY-MM>/manifest.json` 中月份 ≤ day 所在月的最新一個月；沒有回 None。純函數。"""
+    ms = sorted({m.group(1) for f in files for m in [re.match(r"%s/(\d{4}-\d{2})/manifest\.json$" % T0_DIR, f)] if m})
+    ms = [x for x in ms if x <= day[:7]]
+    return ms[-1] if ms else None
+
+
+def parse_tier0(csv_bytes):
+    """本地 tier0 csv → 代號集合（欄名 symbol，沒有就取第一欄）。"""
+    import pandas as pd
+    df = pd.read_csv(io.BytesIO(csv_bytes))
+    col = "symbol" if "symbol" in df.columns else df.columns[0]
+    return {str(x).strip() for x in df[col].dropna() if str(x).strip()}
+
+
+def load_tier0(hf, day, log):
+    """→ (代號集合 或 None, basis)。sha 不符／沒有 → (None, "approx")。"""
+    mon = pick_tier0(hf.list_files(), day)
+    if not mon:
+        log("[每日認證] 第 0 層：dataset 沒有正式名單，用近似")
+        return None, "approx"
+    man = json.loads(hf.read("%s/%s/manifest.json" % (T0_DIR, mon)) or "{}")
+    b = hf.read_bytes("%s/%s/tier0.csv" % (T0_DIR, mon))
+    if b is None or hashlib.sha256(b).hexdigest() != man.get("sha256"):
+        log("[每日認證] ⚠️ 第 0 層名單 %s 缺檔或 sha256 不符，用近似" % mon)
+        return None, "approx"
+    t0 = parse_tier0(b)
+    log("[每日認證] 第 0 層：正式名單 %s（%s）%d 支" % (mon, man.get("rules", ""), len(t0)))
+    return t0, "%s:%s" % (man.get("rules") or "tiers", mon)
+
+
+def deadline_of(date):
+    return (dt.date.fromisoformat(str(date)[:10]) + dt.timedelta(days=REPAIR_DAYS)).isoformat()
+
+
+def normalize_repair(rows, basis_now):
+    """2026-12-24：補代碼欄（全部列）；開著的列重算期限（問題日＋60 天）並按當晚名單重定 tier0；已結案的列只補缺欄。就地更新。"""
+    for r in rows:
+        if not r.get("category_code"):
+            r["category_code"] = CATEGORY_CODE.get(r.get("category"), "")
+        if not r.get("reason_code"):
+            r["reason_code"] = REASON_CODE.get(r.get("reason"), "other")
+        if r.get("status") == "open":
+            r["deadline"] = deadline_of(r["date"])
+            if _T0["set"] is not None:
+                r["tier0"], r["tier0_basis"] = r["symbol"] in _T0["set"], basis_now
+        if r.get("tier0") is None or r.get("tier0") == "":
+            r["tier0"], r["tier0_basis"] = bool(r.get("tier0_approx")), "approx"
+        r["tier0"] = bool(r["tier0"])
+        if not r.get("tier0_basis"):
+            r["tier0_basis"] = "approx"
+    return rows
 
 
 PREF_COLS = ["id", "symbol", "polygon_ticker", "date", "layer", "timestamp", "open", "high", "low", "close", "volume",
@@ -455,7 +529,7 @@ def judge_prev_daily(prows, judged, ref, today, asset=None):
             st["daily_bad"] += 1
             row.update(status="investigating", basis="前一天日線 yahoo≠polygon", category=CAT2)
             items.append(repair_item(s, (asset or {}).get(s), d, "1d", "", diff_fields(y, p), "日線 yahoo≠polygon",
-                                     CAT2, tier0_approx(y), today))
+                                     CAT2, is_tier0(s, y), today, tier0_approx(y)))
         rows.append(row)
     return rows, items, st
 
@@ -536,13 +610,15 @@ def bar_time(day, k):
     return dt.datetime.fromisoformat("%s %s" % (day, k)).replace(tzinfo=ET).isoformat()
 
 
-def repair_item(symbol, asset, day, layer, k, fields, reason, category, tier0, today):
-    fs = dt.date.fromisoformat(today)
+def repair_item(symbol, asset, day, layer, k, fields, reason, category, tier0, today, approx=None):
+    """2026-12-24：deadline＝問題日 day＋60 天（原 today＋60）；tier0＝當晚第 0 層判定；approx＝近似結果（不給＝同 tier0）。"""
     return dict(id="%s|%s|%s|%s|%s" % (symbol, day, layer, k or "", category), symbol=symbol, asset=asset or "",
                 entity_id="", date=day, layer=layer, bar_time=bar_time(day, k), fields=fields, reason=reason,
-                category=category, tier0_approx=bool(tier0), first_seen=today,
-                deadline=(fs + dt.timedelta(days=REPAIR_DAYS)).isoformat(), status="open", attempts=0,
-                last_attempt="", outcome="", td_file="", outcome_detail="")
+                category=category, tier0_approx=bool(tier0 if approx is None else approx), first_seen=today,
+                deadline=deadline_of(day), status="open", attempts=0,
+                last_attempt="", outcome="", td_file="", outcome_detail="",
+                category_code=CATEGORY_CODE.get(category, ""), reason_code=REASON_CODE.get(reason, "other"),
+                tier0=bool(tier0), tier0_basis=_T0["basis"])
 
 
 def close_superseded(rows, day, new_ids):
@@ -623,6 +699,64 @@ def apply_verdicts(rows, verdicts):
     return applied, closed
 
 
+def judge_repair(r, u, pg_day, pg_bar):
+    """2026-12-24 本地修補回報核對（純函數）。r＝待修清單列；u＝回報列（open～close）；
+    pg_day＝Polygon 當日日線 dict 或 None；pg_bar＝Polygon 該根 15 分 dict 或 None。
+    回 (結果, 說明)：結果 ∈ closed／not_passed／no_ref。尺＝Polygon、容差同認證（開高低收，不比量）。"""
+    if str(u.get("source") or "") not in RU_OK:
+        return "not_passed", "source 只能是 yahoo 或 td"
+    try:
+        v = {k: float(u[k]) for k in ("open", "high", "low", "close")}
+    except (TypeError, ValueError, KeyError):
+        return "not_passed", "開高低收缺值"
+    if r["layer"] == "1d":
+        if pg_day is None:
+            return "no_ref", "沒有 Polygon 日線參考"
+        bad = [k for k in ("open", "high", "low", "close") if not px_eq(v[k], pg_day.get(k))]
+        return ("not_passed", "日線仍與 Polygon 不符：" + ",".join(bad)) if bad else ("closed", "日線與 Polygon 一致")
+    if pg_bar is not None:
+        bad = [k for k in ("open", "high", "low", "close") if not px_eq(v[k], pg_bar.get(k))]
+        return ("not_passed", "15 分仍與 Polygon 不符：" + ",".join(bad)) if bad else ("closed", "15 分與 Polygon 一致")
+    if r.get("category") == CAT1 and pg_day is not None:
+        H, L = float(pg_day["high"]), float(pg_day["low"])
+        if v["high"] > H * (1 + HL_TOL) or v["low"] < L * (1 - HL_TOL):
+            return "not_passed", "15 分仍超出 Polygon 日線高低"
+        return "closed", "15 分已不超出 Polygon 日線高低"
+    return "no_ref", "沒有 Polygon 15 分參考"
+
+
+def apply_repair_rows(rows, ups, pg_day_of, pg_bar_of, today):
+    """2026-12-24（純函數）。rows＝待修清單（就地更新）；ups＝回報列 list；pg_day_of(r)／pg_bar_of(r) 取參考。
+    回 (每個 id 的結果 list, 統計)。同一 id 多列只看最後一列。"""
+    by = {r["id"]: r for r in rows}
+    last = {}
+    for u in ups:
+        last[str(u.get("id") or "")] = u
+    items, stc = [], {}
+    for i, u in last.items():
+        r = by.get(i)
+        if r is None:
+            res, why = "unknown_id", "待修清單沒有這個 id"
+        elif r.get("status") != "open":
+            res, why = "not_open", "此項已結案（%s）" % (r.get("outcome") or "")
+        else:
+            res, why = judge_repair(r, u, pg_day_of(r), pg_bar_of(r))
+            r["attempts"] = int(r.get("attempts") or 0) + 1
+            r["last_attempt"] = today
+            if res == "closed":
+                r.update(status="closed", outcome=RU_OK[str(u["source"])], outcome_detail="本地修補：" + why)
+            else:
+                r["outcome_detail"] = "本地修補未通過：" + why
+        items.append({"id": i, "source": str(u.get("source") or ""), "result": res, "detail": why})
+        stc[res] = stc.get(res, 0) + 1
+    return items, stc
+
+
+def ru_pending(files):
+    """→ 有 manifest 的 `_repair_upload/<日>/` 日期（舊到新）。純函數；是否已處理另比回執 sha。"""
+    return sorted({m.group(1) for f in files for m in [re.match(r"%s/(\d{4}-\d{2}-\d{2})/manifest\.json$" % RU, f)] if m})
+
+
 def add_reason(row, reason, category=None):
     """在結果列附加原因代碼（已有就用「；」接）；category 只在原本沒有時填。"""
     rs = [x for x in (row.get("reason") or "").split("；") if x]
@@ -680,10 +814,12 @@ def load_repair(hf):
     import pandas as pd
     df = pd.read_parquet(io.BytesIO(b))
     out = [{k: r.get(k) for k in RL_COLS} for r in df.to_dict("records")]
-    for r in out:                                   # 12-09 以前的清單沒有末兩欄
-        for k in ("td_file", "outcome_detail"):
-            if r.get(k) is None:
+    for r in out:                                   # 12-09 以前的清單沒有末兩欄；12-24 以前沒有代碼／tier0 欄
+        for k in ("td_file", "outcome_detail", "category_code", "reason_code", "tier0_basis"):
+            if r.get(k) is None or (isinstance(r.get(k), float) and r[k] != r[k]):
                 r[k] = ""
+        if r.get("tier0") is None or (isinstance(r.get("tier0"), float) and r["tier0"] != r["tier0"]):
+            r["tier0"] = None
     return out
 
 
@@ -694,6 +830,56 @@ def load_certified(hf):
         return []
     import pandas as pd
     return [{k: r.get(k) for k in CERTD_COLS} for r in pd.read_parquet(io.BytesIO(b)).to_dict("records")]
+
+
+def apply_repair_uploads(hf, rows, today, log):
+    """2026-12-24：讀本地 `_repair_upload/<日>/`，核 sha，逐 id 核對並更新 rows（就地）。回 {日: 回執 doc}（待寫）、統計。
+    已處理且 sha 未變的不重做。讀不到參考的維持 open（no_ref），下次重傳再核。"""
+    import pandas as pd
+    files = hf.list_files()
+    logs, tot = {}, {}
+    ref_cache, pref_cache = {}, {}
+
+    def pg_day_of(r):
+        d = str(r["date"])[:10]
+        if d not in ref_cache:
+            ref_cache[d] = load_ref(hf, d)
+        return (ref_cache[d] or {}).get(pg_ticker(r["symbol"]))
+
+    def pg_bar_of(r):
+        if r["layer"] != "15min":
+            return None
+        for d in {str(r["date"])[:10], str(r.get("first_seen") or "")[:10]}:
+            if d not in pref_cache:
+                df = read_parquet(hf, "%s/_trial/%s/polygon_ref.parquet" % (RES, d)) if d else None
+                pref_cache[d] = {} if df is None else {x["id"]: x for x in df.to_dict("records") if x.get("id")}
+            x = pref_cache[d].get(r["id"])
+            if x is not None:
+                return x
+        return None
+
+    for d in ru_pending(files):
+        mb = hf.read_bytes("%s/%s/manifest.json" % (RU, d))
+        msha = hashlib.sha256(mb).hexdigest()
+        old = json.loads(hf.read("%s/%s.json" % (RU_LOG, d)) or "{}")
+        if old.get("upload_sha256") == msha:
+            continue
+        man = json.loads(mb.decode("utf-8") or "{}")
+        b = hf.read_bytes("%s/%s/repairs.parquet" % (RU, d))
+        want = ((man.get("files") or {}).get("repairs.parquet") or {}).get("sha256")
+        doc = {"date": d, "upload_sha256": msha, "processed_at": now_iso()}
+        if b is None or not want or hashlib.sha256(b).hexdigest() != want:
+            doc.update(status="bad_upload", detail="repairs.parquet 缺檔或 sha256 不符", items=[], counts={})
+            log("[每日認證] ⚠️ 修補回報 %s：缺檔或 sha256 不符" % d)
+        else:
+            ups = pd.read_parquet(io.BytesIO(b)).to_dict("records")
+            items, stc = apply_repair_rows(rows, ups, pg_day_of, pg_bar_of, today)
+            doc.update(status="ok", items=items, counts=stc)
+            for k, v in stc.items():
+                tot[k] = tot.get(k, 0) + v
+            log("[每日認證] 修補回報 %s：%d 列；%s" % (d, len(ups), json.dumps(stc, ensure_ascii=False)))
+        logs[d] = doc
+    return logs, tot
 
 
 def load_ref(hf, day):
@@ -713,6 +899,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
     up = load_upload(hf, day, log)
     if up is None:
         return None
+    _T0["set"], _T0["basis"] = load_tier0(hf, day, log)     # 2026-12-24 本地正式第 0 層
     d_all, m_all = up["daily"], up["m15"]
     d = d_all[d_all["date"].astype(str).str[:10] == day]
     days = {r["symbol"]: r for r in d.to_dict("records")}
@@ -827,7 +1014,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
         pg15[s] = pgb
         mine = dict(bars.get(s, {}))
         st["deep_done"] += 1
-        t0 = tier0_approx(y) if y is not None else False
+        t0 = is_tier0(s, y)
         if y is not None:
             if dok:
                 res[(s, "1d")] = dict(status="certified", basis="yahoo+polygon", check=x["check"], rank=rank)
@@ -840,7 +1027,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
                 if p is not None:
                     res[(s, "1d")]["category"] = CAT2
                     new_items.append(repair_item(s, asset.get(s), day, "1d", "", diff_fields(y, p),
-                                                 "日線 yahoo≠polygon", CAT2, t0, day))
+                                                 "日線 yahoo≠polygon", CAT2, t0, day, tier0_approx(y) if y is not None else False))
         if mine:
             stt, basis, _ = judge_intraday(mine, pgb, None)
             n, okn, bad = compare_bars(mine, pgb)
@@ -851,7 +1038,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
                     row["note"] = "含 %d 根 yahoo≠polygon（進待修清單）" % len(bad)
                 for k in bad:
                     new_items.append(repair_item(s, asset.get(s), day, "15min", k, "ohlc", "15 分 yahoo≠polygon",
-                                                 CAT2, t0, day))
+                                                 CAT2, t0, day, tier0_approx(y) if y is not None else False))
             else:
                 hk = hl_exceed(y, mine) if (y is not None and dok and n) else []
                 if hk:
@@ -862,7 +1049,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
                     if t0:
                         for k in hk:
                             new_items.append(repair_item(s, asset.get(s), day, "15min", k, bar_fields(y, mine[k]),
-                                                         R_HL, CAT1, t0, day))
+                                                         R_HL, CAT1, t0, day, tier0_approx(y)))
             res[(s, "15min")] = row
             res[(s, "1hour")] = dict(row)
             if stt == "investigating" and not row.get("category"):
@@ -893,7 +1080,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
             if r1 is not None:
                 r1.update(status="investigating", basis="日線收盤 yahoo≠td", category=CAT2)
             new_items.append(repair_item(s, asset.get(s), day, "1d", "", "close", "日線收盤 yahoo≠td", CAT2,
-                                         tier0_approx(y), day))
+                                         is_tier0(s, y), day, tier0_approx(y)))
     log("[每日認證] 收盤口徑 %d 支；清單內對 TD 日線：%s" % (len(cc), json.dumps(st["close_td"], ensure_ascii=False)))
 
     # 7. B：本地 h1（Yahoo 原生 60 分，不是 15 分合成）對 15 分合成小時線；已認證但不符 → 1 小時層改查證中
@@ -944,7 +1131,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
             y = pdays.get(s)
             p = (pref or {}).get(pg_ticker(s))
             st["prev_day"]["checked"] += 1
-            t0 = tier0_approx(y) if y is not None else False
+            t0 = is_tier0(s, y)
             if pref is None or y is None or p is None:
                 st["prev_day"]["no_ref"] += 1
                 row = dict(status="investigating", basis="前一天：沒有日線或 Polygon 參考", category="", reason="")
@@ -953,7 +1140,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
                 row = dict(status="investigating", basis="前一天：日線 yahoo≠polygon（分時未認證）", category=CAT2,
                            reason="")
                 new_items.append(repair_item(s, asset.get(s), pday, "1d", "", diff_fields(y, p), "日線 yahoo≠polygon",
-                                             CAT2, t0, day))
+                                             CAT2, t0, day, tier0_approx(y) if y is not None else False))
             else:
                 hk = hl_exceed(y, bb)
                 for r in open_cat1.get(s, []):
@@ -967,7 +1154,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
                     if t0:
                         for k in hk:
                             new_items.append(repair_item(s, asset.get(s), pday, "15min", k, bar_fields(y, bb[k]),
-                                                         R_HL, CAT1, t0, day))
+                                                         R_HL, CAT1, t0, day, tier0_approx(y)))
                 else:
                     st["prev_day"]["certified"] += 1
                     row = dict(status="certified", basis="yahoo_self+polygon_daily（前一天重抓版）", category="",
@@ -1008,6 +1195,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
 
     # 9. 待修清單（累積）
     rl, added, closed = merge_repair(load_repair(hf), new_items, fixed_ids, day)
+    normalize_repair(rl, _T0["basis"])          # 2026-12-24 代碼欄、期限＝問題日＋60、tier0
     sup = close_superseded(rl, day, {r["id"] for r in new_items}) if reupload else 0   # 2026-12-12 重傳重認
     closed += sup
     # 2026-12-09 P2：合併補抓站評理結果（_repair_verdict；待修清單仍只有本程式寫）
@@ -1017,8 +1205,16 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
     except Exception as e:                          # 讀不到評理結果不影響當晚認證；下晚再合併
         v_applied = v_closed = 0
         log("[每日認證] ⚠️ 評理結果合併失敗 %s，下晚再合併" % type(e).__name__)
-    st["repair"] = {"added": added, "closed": closed + v_closed, "open": sum(1 for r in rl if r["status"] == "open"),
-                    "total": len(rl), "verdicts_applied": v_applied, "verdicts_closed": v_closed, "superseded": sup}
+    # 2026-12-24 本地修補回報（_repair_upload）；失敗不影響當晚認證
+    try:
+        ru_logs, ru_st = apply_repair_uploads(hf, rl, day, log)
+    except Exception as e:
+        ru_logs, ru_st = {}, {}
+        log("[每日認證] ⚠️ 修補回報處理失敗 %s，下晚再處理" % type(e).__name__)
+    st["repair"] = {"added": added, "closed": closed + v_closed + ru_st.get("closed", 0),
+                    "open": sum(1 for r in rl if r["status"] == "open"),
+                    "total": len(rl), "verdicts_applied": v_applied, "verdicts_closed": v_closed, "superseded": sup,
+                    "local_repairs": ru_st, "tier0_basis": _T0["basis"]}
     log("[每日認證] 待修清單：新增 %d、關閉 %d（其中評理 %d）、未結 %d、累計 %d；套用評理 %d 筆" % (
         added, closed + v_closed, v_closed, st["repair"]["open"], len(rl), v_applied))
 
@@ -1058,6 +1254,7 @@ def run(day, hf, pg, td_daily, in_list, log, deadline, rnd, reupload=False):
         cst["nightly"], cst["verdict"], cst["revoked"], cst["rows"], cst["certified"]))
     cdf = pd.DataFrame(crows, columns=CERTD_COLS)
     return dict(result=df, queue=qdf, repair=rdf, polyref=pref, certified=cdf, counts=cnt, categories=cats, stats=st,
+                ru_logs=ru_logs,
                 suspects=len(susp),
                 rejected_bars=0, in_list_suspects=sum(x["in_list"] for x in susp), pg_daily=fmt)
 
@@ -1241,7 +1438,7 @@ def main():
            "h1_checked": out["stats"].get("h1_checked"), "h1_mismatch": out["stats"].get("h1_mismatch"),
            "rules": ("只給判定、不提供數值（2026-12-08 Jun）；P1 起認證內不打 TD：第一類（高低超出日線）暫時不修、第 0 層進待修清單；"
                      "收盤口徑只貼標籤（清單內對 Mongo D）；第二類（yahoo≠polygon）進待修清單；報價快照只認收盤、開高低暫定；"
-                     "第 0 層＝當日收盤≥5 且當日量≥100 萬（近似）；2026-12-11 起附 polygon_ref.parquet＝偏差點的 Polygon bar"
+                     "第 0 層＝本地正式名單 _tier0/<月>/（2026-12-24 起；沒有才用近似：當日收盤≥5 且當日量≥100 萬）；2026-12-11 起附 polygon_ref.parquet＝偏差點的 Polygon bar"
                      "（Polygon 沒有預設地位、是一把尺：尺對就用、不對就捨棄，Jun 12-11）"),
            "polygon_ref_rows": len(out["polyref"]),
            "polygon_ref_scope": "所有有問題的列（查證中或第一類／第二類），鍵 symbol＋date＋layer（2026-12-19）",
@@ -1255,6 +1452,8 @@ def main():
     hf.add(base + "/polygon_ref.parquet", pb)
     hf.add(base + "/manifest.json", json.dumps(man, ensure_ascii=False, indent=1))
     hf.add(RL + "/repair_list.parquet", lb)
+    for d, doc in (out.get("ru_logs") or {}).items():      # 2026-12-24 修補回報回執
+        hf.add("%s/%s.json" % (RU_LOG, d), json.dumps(doc, ensure_ascii=False, indent=1))
     cst = out["stats"].get("certified_ledger") or {}
     hf.add(CERTD + "/certified.parquet", cb)
     hf.add(CERTD + "/manifest.json", json.dumps({"version": a.date, "processed_at": now_iso(), "sha256": hashlib.sha256(cb).hexdigest(),
@@ -1270,7 +1469,9 @@ def main():
                                   ensure_ascii=False, indent=1))
     hf.add(RL + "/manifest.json", json.dumps({"version": a.date, "processed_at": now_iso(), "sha256": lsha,
                                               "rows": len(out["repair"]), "repair": out["stats"].get("repair"),
-                                              "columns": RL_COLS, "deadline_days": REPAIR_DAYS},
+                                              "columns": RL_COLS, "deadline_days": REPAIR_DAYS,
+                                              "deadline_from": "date",      # 2026-12-24：期限＝問題日＋60 天
+                                              "tier0_basis": (out["stats"].get("repair") or {}).get("tier0_basis")},
                                              ensure_ascii=False, indent=1))
     hf.flush(".", "daily_cert %s" % a.date)
     log("[每日認證] ✅ 已寫 %s：%s；類別 %s；Polygon 偏差參考 %d 列；用時 %.1f 分" % (

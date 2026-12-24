@@ -81,12 +81,15 @@ def needs(r):
 
 
 def due(r, today):
-    """這一列今天該不該請 TD。第二類：隔天就請（Jun 12-09）；第一類：首見滿 45 天且第 0 層近似。"""
+    """這一列今天該不該請 TD。第二類：隔天就請（Jun 12-09）；第一類：首見滿 45 天且第 0 層（2026-12-24 起看 tier0 欄，舊列退回 tier0_approx）。"""
     if r["category"] == DC.CAT2:
         return True
     if r["category"] == DC.CAT1:
         fs = dt.date.fromisoformat(str(r["first_seen"])[:10])
-        return bool(r.get("tier0_approx")) and (today - fs).days >= CAT1_AFTER_DAYS
+        t0 = r.get("tier0")                                    # 2026-12-24 正式第 0 層優先（parquet 讀回是 numpy bool）
+        if t0 is None or t0 != t0:
+            t0 = r.get("tier0_approx")
+        return bool(t0) and (today - fs).days >= CAT1_AFTER_DAYS
     return False
 
 

@@ -420,4 +420,57 @@ ok(g["NOP"]["status"] == "investigating" and g["NOP"]["basis"] == "前一天日�
 ok(g["Q"]["status"] == "certified" and g["Q"]["category"] == C.CAT_PROV, "報價快照只認收盤")
 ok(js == {"checked": 4, "certified": 2, "daily_bad": 1, "no_pg": 1}, js)
 ok(C.CERT_RULES == "cert_dc.v2", "規則升號 v2")
+# 2026-12-24 三點＋正式第 0 層＋修補回報
+ok(C.repair_item("X", "stock", "2026-12-04", "1d", "", "close", "日線 yahoo≠polygon", C.CAT2, True, "2026-12-20")["deadline"]
+   == "2027-02-02", "期限＝問題日＋60 天（不是首見日）")
+it = C.repair_item("X", "stock", "2026-12-04", "15min", "10:00", "high", C.R_HL, C.CAT1, True, "2026-12-05", approx=False)
+ok(it["category_code"] == "c1" and it["reason_code"] == "intraday_outside_daily" and it["tier0"] is True
+   and it["tier0_approx"] is False and set(it) == set(C.RL_COLS), "新項帶代碼欄、tier0 與近似分開記")
+ok([C.REASON_CODE[x] for x in ("15 分 yahoo≠polygon", "日線 yahoo≠polygon", "日線收盤 yahoo≠td")]
+   == ["intraday_yahoo_ne_polygon", "daily_yahoo_ne_polygon", "daily_close_yahoo_ne_td"], "四種原因代碼")
+fl = ["_tier0/2026-11/manifest.json", "_tier0/2026-12/manifest.json", "_tier0/2027-01/manifest.json", "_tier0/2026-12/tier0.csv"]
+ok(C.pick_tier0(fl, "2026-12-23") == "2026-12" and C.pick_tier0(fl, "2026-11-30") == "2026-11"
+   and C.pick_tier0(fl, "2026-10-01") is None, "第 0 層名單取當月以前最新一份")
+ok(C.parse_tier0(b"symbol,asset\nSPY,etf\nAAPL,stock\n") == {"SPY", "AAPL"}, "名單 csv 讀代號")
+old = [dict(C.repair_item("A", "stock", "2026-12-08", "1d", "", "close", "日線 yahoo≠polygon", C.CAT2, False, "2026-12-10"),
+            deadline="2027-02-08", category_code="", reason_code="", tier0=None, tier0_basis=""),
+       dict(C.repair_item("B", "stock", "2026-12-08", "1d", "", "close", "日線 yahoo≠polygon", C.CAT2, True, "2026-12-10"),
+            deadline="2027-02-08", status="closed", category_code="", reason_code="", tier0=None, tier0_basis="")]
+C._T0["set"], C._T0["basis"] = {"A"}, "tiers.v2:2026-12"
+C.normalize_repair(old, C._T0["basis"])
+ok(old[0]["deadline"] == "2027-02-06" and old[0]["tier0"] is True and old[0]["tier0_basis"] == "tiers.v2:2026-12"
+   and old[0]["category_code"] == "c2" and old[0]["reason_code"] == "daily_yahoo_ne_polygon", "開著的舊項：重算期限、按名單定 tier0、補代碼")
+ok(old[1]["deadline"] == "2027-02-08" and old[1]["tier0"] is True and old[1]["tier0_basis"] == "approx"
+   and old[1]["reason_code"] == "daily_yahoo_ne_polygon", "已結案的：期限不動、tier0 取近似、只補代碼")
+ok(C.is_tier0("A", None) and not C.is_tier0("Z", dict(close=100, volume=9e9)), "有名單就只看名單")
+C._T0["set"], C._T0["basis"] = None, "approx"
+ok(C.is_tier0("Z", dict(close=100, volume=9e9)) and not C.is_tier0("Z", None), "沒有名單退回近似")
+# 修補回報核對（純函數）
+r1d = C.repair_item("D1", "stock", "2026-12-08", "1d", "", "close", "日線 yahoo≠polygon", C.CAT2, True, "2026-12-09")
+r15 = C.repair_item("M2", "stock", "2026-12-08", "15min", "10:00", "ohlc", "15 分 yahoo≠polygon", C.CAT2, True, "2026-12-09")
+rc1 = C.repair_item("M1", "stock", "2026-12-08", "15min", "10:15", "high", C.R_HL, C.CAT1, True, "2026-12-09")
+pgd = bar(10, 11, 9, 10.5)
+ok(C.judge_repair(r1d, dict(source="yahoo", **bar(10, 11, 9, 10.504)), pgd, None)[0] == "closed", "日線：容差內通過")
+ok(C.judge_repair(r1d, dict(source="yahoo", **bar(10, 11, 9, 10.7)), pgd, None) == ("not_passed", "日線仍與 Polygon 不符：close"), "日線：仍不符")
+ok(C.judge_repair(r1d, dict(source="yahoo", **bar(10, 11, 9, 10.5)), None, None)[0] == "no_ref", "日線：沒有參考")
+ok(C.judge_repair(r1d, dict(source="mpq", **bar(10, 11, 9, 10.5)), pgd, None)[0] == "not_passed", "source 只收 yahoo／td")
+ok(C.judge_repair(r1d, dict(source="td", open=10, high=11, low=9, close=None), pgd, None)[0] == "not_passed", "缺值不通過")
+ok(C.judge_repair(r15, dict(source="td", **bar(10.1, 10.3, 10, 10.2)), pgd, bar(10.1, 10.3, 10, 10.2))[0] == "closed", "15 分：對 Polygon 15 分")
+ok(C.judge_repair(r15, dict(source="td", **bar(10.1, 10.3, 10, 10.2)), pgd, None)[0] == "no_ref", "15 分第二類沒有 Polygon 15 分 → no_ref")
+ok(C.judge_repair(rc1, dict(source="yahoo", **bar(10, 10.9, 9.5, 10)), pgd, None)[0] == "closed"
+   and C.judge_repair(rc1, dict(source="yahoo", **bar(10, 11.2, 9.5, 10)), pgd, None)[0] == "not_passed", "第一類：看是否仍超出 Polygon 日線")
+rows = [dict(r1d), dict(r15), dict(rc1, status="closed", outcome="yahoo_fixed")]
+ups = [dict(id=r1d["id"], source="yahoo", **bar(10, 11, 9, 9.0)), dict(id=r1d["id"], source="td", **bar(10, 11, 9, 10.5)),
+       dict(id=r15["id"], source="yahoo", **bar(1, 1, 1, 1)), dict(id=rc1["id"], source="yahoo", **bar(10, 10.5, 9.5, 10)),
+       dict(id="NOPE", source="yahoo", **bar(1, 1, 1, 1))]
+its, stc = C.apply_repair_rows(rows, ups, lambda r: pgd, lambda r: bar(10.1, 10.3, 10, 10.2) if r["layer"] == "15min" else None, "2026-12-26")
+ok(stc == {"closed": 1, "not_passed": 1, "not_open": 1, "unknown_id": 1}, stc)
+ok(rows[0]["status"] == "closed" and rows[0]["outcome"] == "local_td_ok" and rows[0]["attempts"] == 1
+   and rows[0]["last_attempt"] == "2026-12-26", "同 id 取最後一列；通過→closed＋local_td_ok")
+ok(rows[1]["status"] == "open" and rows[1]["outcome_detail"].startswith("本地修補未通過") and rows[1]["attempts"] == 1, "未通過維持 open")
+ok(rows[2]["outcome"] == "yahoo_fixed", "已結案的不改")
+ok(all(set(x) == {"id", "source", "result", "detail"} for x in its), "回執不含價格（只有 id／來源／結果／說明）")
+ok(C.ru_pending(["_repair_upload/2026-12-26/manifest.json", "_repair_upload/2026-12-25/repairs.parquet",
+                 "_repair_upload/x/manifest.json"]) == ["2026-12-26"], "只認有 manifest 的日期目錄")
+ok("local_refetch_ok" not in C.VERDICT_OK and "local_td_ok" not in C.VERDICT_OK, "本地修補不進已認證累積檔")
 print("daily_cert 離線測試 %d 項通過" % N)

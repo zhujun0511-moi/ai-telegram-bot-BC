@@ -240,6 +240,10 @@ check("第二類隔天就請 TD", RA.due(r2, today))
 check("第一類未滿 45 天不請", not RA.due(r1, dt.date(2026, 12, 9)))
 check("第一類滿 45 天、第 0 層才請", RA.due(r1, dt.date(2026, 12, 10)) and not RA.due(dict(r1, tier0_approx=False),
                                                                                   dt.date(2026, 12, 10)))
+import numpy as np
+check("2026-12-24 tier0 欄優先於近似（numpy bool 也認）", RA.due(dict(r1, tier0_approx=False, tier0=np.bool_(True)), dt.date(2026, 12, 10))
+      and not RA.due(dict(r1, tier0_approx=True, tier0=np.bool_(False)), dt.date(2026, 12, 10))
+      and RA.due(dict(r1, tier0=None), dt.date(2026, 12, 10)) and RA.due(dict(r1, tier0=float("nan")), dt.date(2026, 12, 10)))
 check("第一類要 TD 15 分＋日線", RA.needs(r1) == [("15min", "2026-10-20"), ("1day", "2026-10-20")])
 cands = [dict(r2, id="a|%d" % i, symbol="S%d" % i) for i in range(5)] + [dict(r2, id="dup", symbol="S0", date="2026-12-05")]
 cands = sorted(cands, key=lambda r: (r["first_seen"], r["date"], r["id"]))
@@ -296,7 +300,8 @@ vs = [dict(id="a", outcome="kept_marked", reason="", detail="x", close=True, td_
 check("評理合併：close→closed、其餘照填", DC.apply_verdicts(rows, vs) == (2, 1) and rows[0]["status"] == "closed"
       and rows[1]["status"] == "open" and rows[1]["td_file"] == "f.parquet" and rows[1]["attempts"] == 1, rows)
 check("評理合併：同一筆只套一次、已結案不改", DC.apply_verdicts(rows, vs) == (0, 0) and rows[2]["outcome"] == "yahoo_fixed")
-check("待修清單 19 欄", len(DC.RL_COLS) == 19 and DC.RL_COLS[-2:] == ["td_file", "outcome_detail"])
+check("待修清單 23 欄（2026-12-24 加 4 欄）", len(DC.RL_COLS) == 23 and DC.RL_COLS[17:19] == ["td_file", "outcome_detail"]
+      and DC.RL_COLS[-4:] == ["category_code", "reason_code", "tier0", "tier0_basis"])
 
 # ══ C. 整段：快照→挑單→抓→評理 ══════════════════════════════════
 D = "2026-12-08"
