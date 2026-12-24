@@ -12,7 +12,9 @@ name: TEMP Precompute Lanes (臨時：第二期指標＋關鍵位置，做完就
 # 程式在私有 dataset 的程式包（指紋釘死，不用 latest）；日誌只印支數／秒數、不印價格。
 # 每 60 分鐘才上傳一次（2026-12-23 第一輪實測：15 線每 20 分鐘各傳兩次 → HF 提交次數超限 429、每次卡約 1 小時，算力閒置約八成）。
 # 時限 220 分鐘不再開新股票：最長一支在 GitHub 機器上可能要 1.5 小時，留餘量不撞 345 分鐘步驟上限（撞到會丟掉沒上傳的部分）。
-# 刪除條件：兩期全部線剩 0 支、讀回核對通過、告知 Jun 後刪本檔。
+# 第三期（2026-12-24 Jun「照范围开工」；工單 local-spec_request-keylevel_struct-2026-12-24-1）：phase=p3＝關鍵位置積木 kstruct_v1
+#   （結構定義，週日時 15 分；只做 SPY＋需求 01 個股 1,034 支）→ market_v1/derived/kstruct_v1/；記帳 kl_v1/_shards/lane_XXof15_p3.json。
+# 刪除條件：三期全部線剩 0 支、讀回核對通過、告知 Jun 後刪本檔。
 
 on:
   workflow_dispatch:
@@ -21,10 +23,10 @@ on:
         description: "程式包 sha256（完整 64 碼）"
         required: true
       phase:
-        description: "哪一期：p1＝指標全部＋關鍵位置月週日時；p2＝只算關鍵位置 15 分鐘"
+        description: "哪一期：p1＝指標全部＋關鍵位置月週日時；p2＝只算關鍵位置 15 分鐘；p3＝關鍵位置積木（結構定義）"
         required: true
         type: choice
-        options: ["p1", "p2"]
+        options: ["p1", "p2", "p3"]
         default: "p1"
       lanes:
         description: "線數"
