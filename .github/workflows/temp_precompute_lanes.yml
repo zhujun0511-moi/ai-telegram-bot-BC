@@ -14,20 +14,27 @@ name: TEMP Precompute Lanes (臨時：第二期指標＋關鍵位置，做完就
 # 時限 220 分鐘不再開新股票：最長一支在 GitHub 機器上可能要 1.5 小時，留餘量不撞 345 分鐘步驟上限（撞到會丟掉沒上傳的部分）。
 # 第三期（2026-12-24 Jun「照范围开工」；工單 local-spec_request-keylevel_struct-2026-12-24-1）：phase=p3＝關鍵位置積木 kstruct_v1
 #   （結構定義，週日時 15 分；只做 SPY＋需求 01 個股 1,034 支）→ market_v1/derived/kstruct_v1/；記帳 kl_v1/_shards/lane_XXof15_p3.json。
+# 2026-12-25 新存法（handoff_subsystem_engine_cache.md §7.5～7.8）：p4＝回測庫全部股票（分時道氏＋關鍵位置月週日時＋積木）、p5＝全部股票的關鍵位置 15 分。
+#   p4／p5 走 seglane：每條線每小時最多提交一次、避開美東 20:30～22:30 與 00:00～02:00、全庫近一小時滿 60 次就延後、被 429 擋不停工。
+#   ⛔ p1～p3 的舊寫法會打滿 dataset 提交上限（12-24 擠掉夜間鏈），不再使用；選到就直接停。兩個庫全部算完前不得刪本檔（Jun 12-25）。
 # 刪除條件：三期全部線剩 0 支、讀回核對通過、告知 Jun 後刪本檔。
 
+# 每週接算（2026-12-25 Jun「更新數據後如何激發計算」）：每天檢查一次，回測庫多了新的一週才開 15 條線；p4 算完自動接 p5。
+#   程式包指紋放 repository variable SEG_BUNDLE；沒設定＝排程什麼都不做（全量第一輪跑完、核對過才設）。
 on:
+  schedule:
+    - cron: "23 7 * * *"          # 美東約 02:23～03:23，避開每日認證 00:00～02:00
   workflow_dispatch:
     inputs:
       bundle:
         description: "程式包 sha256（完整 64 碼）"
         required: true
       phase:
-        description: "哪一期：p1＝指標全部＋關鍵位置月週日時；p2＝只算關鍵位置 15 分鐘；p3＝關鍵位置積木（結構定義）"
+        description: "哪一期：p4＝全庫分時道氏＋關鍵位置月週日時＋積木；p5＝全庫關鍵位置 15 分鐘"
         required: true
         type: choice
-        options: ["p1", "p2", "p3"]
-        default: "p1"
+        options: ["p4", "p5"]
+        default: "p4"
       lanes:
         description: "線數"
         default: "15"
@@ -40,9 +47,12 @@ on:
       round_max:
         description: "最多幾輪"
         default: "6"
-      next_bundle:
-        description: "第一期全部做完後自動開第二期用的程式包（完整 64 碼；空＝不自動開）"
-        default: "b33365d3bacaa3ea93ea8814af1ea9567aaba3be0a6a5b6e21541b5b071b34e3"
+      chain:
+        description: "p4 全部做完後自動接 p5（1＝是）"
+        default: "0"
+      limit:
+        description: "試跑：每條線只做幾支（填了就只跑這一輪、不接下一輪；空＝全部）"
+        default: ""
 
 permissions:
   contents: read
@@ -53,7 +63,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    if: github.event_name == 'schedule' && vars.SEG_BUNDLE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install huggingface_hub requests pandas pyarrow numpy
+
+      - name: Check for new week
+        env:
+          HF_TOKEN:                       ${{ secrets.HF_TOKEN }}
+          SWING_CODE_BUNDLE:              ${{ vars.SEG_BUNDLE }}
+          SEG_NEED_FILE:                  ${{ github.workspace }}/seg_need.txt
+          HF_HUB_DISABLE_PROGRESS_BARS:   "1"
+        working-directory: swing_lab
+        run: python bootstrap.py segcheck
+
+      - name: Dispatch lanes when there is new data
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE: ${{ vars.SEG_BUNDLE }}
+        run: |
+          need=$(cat seg_need.txt); echo "要做：$need"
+          if [ "$need" = "p4" ] || [ "$need" = "p5" ]; then
+            gh workflow run temp_precompute_lanes.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f bundle="$BUNDLE" -f phase="$need" -f chain=1
+          fi
+
   lane:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 355
     strategy:
@@ -80,8 +126,11 @@ jobs:
           PYTHONUNBUFFERED:               "1"
           HF_HUB_DISABLE_PROGRESS_BARS:   "1"
           PRE2_LEFT_FILE:                 ${{ github.workspace }}/left_${{ matrix.lane }}.txt
+          LIMIT:                          ${{ inputs.limit }}
         working-directory: swing_lab
-        run: python bootstrap.py lane --lane ${{ matrix.lane }} --of ${{ inputs.lanes }} --phase ${{ inputs.phase }} --procs 4 --deadline-min 220 --flush-min 60
+        run: |
+          if ! [[ "$LIMIT" =~ ^[0-9]*$ ]] || [ "$LIMIT" = "0" ]; then echo "limit 只能是正整數"; exit 1; fi
+          python bootstrap.py seglane --lane ${{ matrix.lane }} --of ${{ inputs.lanes }} --phase ${{ inputs.phase }} --procs 4 --deadline-min 220 --flush-min 60 ${LIMIT:+--limit "$LIMIT"}
 
       - name: Report left
         if: always()
@@ -99,7 +148,7 @@ jobs:
 
   next-round:
     needs: lane
-    if: always()
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.limit == ''
     runs-on: ubuntu-latest
     steps:
       - name: Download left counts
@@ -115,7 +164,8 @@ jobs:
           ROUND: ${{ inputs.round }}
           ROUND_MAX: "12"          # 2026-12-23 實測 GitHub 機器比本機慢約一倍，每期約需 5 輪 → 固定 12（輸入值不再用）
           PHASE: ${{ inputs.phase }}
-          NEXT_BUNDLE: ${{ inputs.next_bundle }}
+          CHAIN: ${{ inputs.chain }}
+          BUNDLE: ${{ inputs.bundle }}
         run: |
           todo="["; sep=""
           for f in left/left_*.txt; do
@@ -126,15 +176,14 @@ jobs:
           echo "還沒做完的線：$todo（第 $ROUND 輪／最多 $ROUND_MAX 輪）"
           if [ "$todo" = "[]" ]; then
             echo "這一期全部做完（$PHASE）"
-            if [ "$PHASE" = "p1" ] && [ -n "$NEXT_BUNDLE" ]; then     # Jun 12-23「肯定要做第二期」→ 第一期做完自動開第二期
+            if [ "$PHASE" = "p4" ] && [ "$CHAIN" = "1" ]; then
               gh workflow run temp_precompute_lanes.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-                -f bundle="$NEXT_BUNDLE" -f phase=p2 -f lanes="${{ inputs.lanes }}" \
-                -f lane_list="[$(seq -s, 0 $(( ${{ inputs.lanes }} - 1 )))]" -f round=1 -f next_bundle=""
-              echo "已自動開第二期"
+                -f bundle="$BUNDLE" -f phase=p5 -f lanes="${{ inputs.lanes }}" -f chain=1
+              echo "已自動接 p5"
             fi
             exit 0
           fi
           if [ "$ROUND" -ge "$ROUND_MAX" ]; then echo "已到最多輪數，停（交人工看）"; exit 0; fi
           gh workflow run temp_precompute_lanes.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
             -f bundle="${{ inputs.bundle }}" -f phase="${{ inputs.phase }}" -f lanes="${{ inputs.lanes }}" -f lane_list="$todo" \
-            -f round="$((ROUND + 1))" -f round_max="$ROUND_MAX" -f next_bundle="$NEXT_BUNDLE"
+            -f round="$((ROUND + 1))" -f round_max="$ROUND_MAX" -f chain="$CHAIN"
